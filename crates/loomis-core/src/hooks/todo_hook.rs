@@ -286,7 +286,7 @@ mod tests {
                 Role::System,
                 format!(
                     "{} summary text",
-                    agent_oxide::hooks::COMPACT_SUMMARY_MARKER
+                    agent_oxide::compact::COMPACT_SUMMARY_MARKER
                 ),
             ));
             mem.push(Message::new(Role::User, "hello"));
@@ -301,7 +301,7 @@ mod tests {
             .iter()
             .position(|m| {
                 m.content
-                    .starts_with(agent_oxide::hooks::COMPACT_SUMMARY_MARKER)
+                    .starts_with(agent_oxide::compact::COMPACT_SUMMARY_MARKER)
             })
             .expect("[COMPACT_SUMMARY] message should be preserved");
         let todo_pos = mem

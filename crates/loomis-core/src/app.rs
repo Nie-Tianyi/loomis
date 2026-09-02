@@ -10,7 +10,7 @@ use agent_oxide::memory::{Memory, PendingHints, SharedMemory};
 use agent_oxide::observability::TraceStore;
 use agent_oxide::persistence::PersistenceConfig;
 use agent_oxide::skills::SkillRegistry;
-use agent_oxide::subagent::SubagentConfig;
+use agent_oxide::subagent::{SubagentRegistry, SubagentTool};
 use agent_oxide::tools::ToolRegistry;
 use tokio::sync::mpsc;
 
@@ -62,6 +62,9 @@ pub(crate) struct AgentKit {
     pub skill_registry: Arc<SkillRegistry>,
     /// Currently active skills — written by [`SkillTool`], read by [`SkillHook`].
     pub active_skills: agent_oxide::skills::ActiveSkills,
+    /// Tool names of the registered subagent tools (definition names) —
+    /// consumed by frontends to render subagent tool summaries.
+    pub subagent_names: Vec<String>,
     /// Shell-command policy — the same instance backing [`SandboxHook`],
     /// exposed via [`Runtime::classify_shell`](crate::runtime::Runtime::classify_shell)
     /// so frontends can classify user `!command` invocations
@@ -125,6 +128,63 @@ fn seed_default_skills(workspace_root: &Path) {
             path = %seed_path.display(),
             error = %e,
             "Failed to seed default skill",
+        ),
+    }
+}
+
+/// Seed the default subagent definition into `.loomis/subagents/` if no
+/// `.md` files exist there.
+///
+/// Idempotent, same policy as [`seed_default_skills`]: if the directory
+/// already contains any `.md` files (user-created or previously seeded),
+/// this function is a no-op. Subagent tools are fully driven by
+/// `subagents/*.md` definitions (one tool per definition, named after its
+/// `name` field) — this seed guarantees the default read-only
+/// `investigator` is present on first run.
+fn seed_default_subagents(workspace_root: &Path) {
+    let subagents_dir = workspace_root.join(".loomis").join("subagents");
+
+    // Check if any .md files already exist. If so, the user has intentionally
+    // authored (or previously seeded) definitions — don't touch anything.
+    if subagents_dir.exists() {
+        let has_md = std::fs::read_dir(&subagents_dir)
+            .map(|rd| {
+                rd.flatten()
+                    .any(|e| e.path().extension().is_some_and(|ext| ext == "md"))
+            })
+            .unwrap_or(false);
+        if has_md {
+            tracing::debug!(
+                dir = %subagents_dir.display(),
+                "Subagent definitions already exist, skipping seed",
+            );
+            return;
+        }
+    }
+
+    // Create the directory (idempotent).
+    if let Err(e) = std::fs::create_dir_all(&subagents_dir) {
+        tracing::error!(
+            dir = %subagents_dir.display(),
+            error = %e,
+            "Failed to create subagents directory",
+        );
+        return;
+    }
+
+    // Write the embedded default definition.
+    let seed_path = subagents_dir.join("investigator.md");
+    let content = include_str!("../subagents/investigator.md");
+
+    match std::fs::write(&seed_path, content) {
+        Ok(()) => tracing::info!(
+            path = %seed_path.display(),
+            "Seeded default investigator subagent",
+        ),
+        Err(e) => tracing::error!(
+            path = %seed_path.display(),
+            error = %e,
+            "Failed to seed default subagent",
         ),
     }
 }
@@ -220,6 +280,18 @@ pub(crate) fn assemble(
     let skill_registry = Arc::new(SkillRegistry::discover(&skill_search_paths));
     let active_skills: agent_oxide::skills::ActiveSkills = Arc::new(RwLock::new(HashMap::new()));
 
+    // ── Subagents ─────────────────────────────────────────────
+    // Seed the default investigator definition, then discover Markdown
+    // definitions from project and user directories. Each definition
+    // becomes one tool named after its `name` field. Discover never
+    // fails — bad files are warned and skipped, missing dirs are empty.
+    seed_default_subagents(workspace_root);
+    let subagent_search_paths = vec![
+        workspace_root.join(".loomis").join("subagents"),
+        dirs_fallback().join(".loomis").join("subagents"),
+    ];
+    let subagent_registry = SubagentRegistry::discover(&subagent_search_paths);
+
     // ── Tool registry ────────────────────────────────────────
     let mut registry = ToolRegistry::new();
 
@@ -251,25 +323,9 @@ pub(crate) fn assemble(
     let title_client = client.clone(); // clone for PersistenceHook title generation
     let compact_client = DeepSeekClient::new(api_key);
 
-    // ── Subagent tool (read-only subset, no shell, no write, no task) ──
-    let subagent_registry = agent_oxide::subagent::filter_tools(
-        &registry,
-        &["read", "ls", "glob", "grep", "calculator"],
-    );
-    let subagent_registry = Arc::new(subagent_registry);
-
-    let subagent_config = SubagentConfig {
-        model: flash_model.to_string(),
-        ..Default::default()
-    };
-    let subagent_tool = agent_oxide::subagent::SubagentTool::new(
-        subagent_client,
-        subagent_config,
-        subagent_registry,
-        memory.clone(),
-    )
-    .with_trace_store(trace_store.clone());
-    registry.register(Arc::new(subagent_tool));
+    // ── Subagent tools are registered below, after the parent tool set is
+    // complete — the parent registry handed to SubagentTool::new must not
+    // contain subagent tools (recursion is prevented by construction).
 
     // AskUserQuestionTool — lets the LLM ask the user questions.
     let ask_tool = AskUserQuestionTool::new(response_router.clone(), agent_tx.clone());
@@ -300,6 +356,33 @@ pub(crate) fn assemble(
         active_skills.clone(),
     )));
 
+    // ── Subagent tools (Markdown-defined; one tool per definition) ──
+    // Registered after all parent tools so the registry handed to
+    // SubagentTool::new contains no subagent tools (the framework's
+    // recursion-prevention contract). Definitions without a `model`
+    // field fall back to `flash_model` — the same "subagents run on the
+    // cheap model" behaviour as before 0.7.0.
+    let mut subagent_names: Vec<String> = Vec::new();
+    for def in subagent_registry.list() {
+        if registry.has(&def.name) {
+            tracing::warn!(
+                name = %def.name,
+                "subagent definition skipped — a parent tool with this name already exists",
+            );
+            continue;
+        }
+        let tool = SubagentTool::new(
+            subagent_client.clone(),
+            def.clone(),
+            &registry,
+            memory.clone(),
+            flash_model,
+        )
+        .with_trace_store(trace_store.clone());
+        registry.register(Arc::new(tool));
+        subagent_names.push(def.name.clone());
+    }
+
     let tool_names: Vec<String> = registry.iter().map(|(n, _)| n.to_string()).collect();
     let registry = Arc::new(registry);
 
@@ -324,6 +407,7 @@ pub(crate) fn assemble(
         plan_mode.clone(),
         plan_file_path.clone(),
         workspace_root.to_path_buf(),
+        subagent_registry.clone(),
     );
 
     // SandboxHook — shell approval, resource tracking, audit logging
@@ -336,9 +420,9 @@ pub(crate) fn assemble(
     approval_hook.set_agent_tx(agent_tx.clone());
 
     // MicroCompactHook — clears old tool output content
-    let micro_compact = agent_oxide::hooks::MicroCompactHook::new(
-        agent_oxide::hooks::DEFAULT_KEEP_RECENT_TOOL_OUTPUTS,
-        agent_oxide::hooks::DEFAULT_COMPACT_ELIGIBLE_TOOLS
+    let micro_compact = agent_oxide::compact::MicroCompactHook::new(
+        agent_oxide::compact::DEFAULT_KEEP_RECENT_TOOL_OUTPUTS,
+        agent_oxide::compact::DEFAULT_COMPACT_ELIGIBLE_TOOLS
             .iter()
             .map(|s| s.to_string())
             .collect(),
@@ -346,10 +430,10 @@ pub(crate) fn assemble(
 
     // MacroCompactHook — LLM summarisation when over budget.
     // Blocks the agent task via agent_oxide::engine::block_on (separate thread from the frontend).
-    let macro_compact = agent_oxide::hooks::MacroCompactHook::new(
+    let macro_compact = agent_oxide::compact::MacroCompactHook::new(
         flash_model.to_string(),
-        agent_oxide::hooks::DEFAULT_COMPACT_TOKEN_LIMIT,
-        agent_oxide::hooks::DEFAULT_KEEP_LAST_N,
+        agent_oxide::compact::DEFAULT_COMPACT_TOKEN_LIMIT,
+        agent_oxide::compact::DEFAULT_KEEP_LAST_N,
         compact_client,
     );
 
@@ -368,6 +452,7 @@ pub(crate) fn assemble(
         workspace_root.to_path_buf(),
         tool_names.clone(),
         skill_registry.clone(),
+        Arc::new(subagent_registry.clone()),
     );
 
     // TodoListHook — maintains the [TODO] System message from the shared
@@ -446,6 +531,7 @@ pub(crate) fn assemble(
         plan_dir,
         skill_registry,
         active_skills,
+        subagent_names,
         shell_filter,
         shell_runner,
     })
@@ -543,5 +629,72 @@ mod tests {
         assert_eq!(skill.name, "skill-generator");
         assert!(!skill.content.is_empty());
         assert!(skill.content.contains("YAML frontmatter"));
+    }
+
+    #[test]
+    fn test_subagent_seeds_when_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_default_subagents(tmp.path());
+        let seeded = tmp
+            .path()
+            .join(".loomis")
+            .join("subagents")
+            .join("investigator.md");
+        assert!(seeded.exists(), "seed file should be created");
+        let content = std::fs::read_to_string(&seeded).unwrap();
+        assert!(content.contains("name: investigator"));
+    }
+
+    #[test]
+    fn test_subagent_seed_idempotent_when_files_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let subagents_dir = tmp.path().join(".loomis").join("subagents");
+        std::fs::create_dir_all(&subagents_dir).unwrap();
+        // Create a user definition.
+        std::fs::write(
+            subagents_dir.join("my-agent.md"),
+            "---\nname: my-agent\ndescription: User agent.\ntools: [read]\n---\nBody.",
+        )
+        .unwrap();
+
+        seed_default_subagents(tmp.path());
+
+        // The user's definition must not be overwritten.
+        let user_def = std::fs::read_to_string(subagents_dir.join("my-agent.md")).unwrap();
+        assert!(user_def.contains("name: my-agent"));
+        // The seed file should not exist because .md files already existed.
+        assert!(
+            !subagents_dir.join("investigator.md").exists(),
+            "seed file should not be created when definitions already exist"
+        );
+    }
+
+    #[test]
+    fn test_subagent_seed_creates_missing_dir() {
+        // No .loomis/ directory at all — seed should create it.
+        let tmp = tempfile::tempdir().unwrap();
+        let looms_dir = tmp.path().join(".loomis");
+        assert!(!looms_dir.exists(), "precondition: no .loomis dir");
+
+        seed_default_subagents(tmp.path());
+
+        assert!(looms_dir.exists(), ".loomis should be created");
+        assert!(
+            looms_dir.join("subagents").join("investigator.md").exists(),
+            "seed file should be created"
+        );
+    }
+
+    #[test]
+    fn test_seeded_subagent_discovered_by_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_default_subagents(tmp.path());
+        let paths = vec![tmp.path().join(".loomis").join("subagents")];
+        let reg = SubagentRegistry::discover(&paths);
+        assert_eq!(reg.list().len(), 1);
+        let def = reg.by_name("investigator").unwrap();
+        assert_eq!(def.name, "investigator");
+        assert_eq!(def.tools, vec!["read", "ls", "glob", "grep", "calculator"]);
+        assert!(!def.system_prompt.is_empty());
     }
 }

@@ -14,7 +14,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 > `c:/Users/Administrator/RustroverProjects/agent_oxide` (open source, GitHub).
 > This repo is the Loomis application only, in two layers: **`loomis-core`**
 > (UI-agnostic agent core) and **`bins/loomis`** (the TUI, a pure binary).
-> `crates/loomis-core/Cargo.toml` depends on `agent_oxide = "0.6.1"` from
+> `crates/loomis-core/Cargo.toml` depends on `agent_oxide = "0.7.0"` from
 > crates.io; `bins/loomis` depends only on `loomis-core` — never on
 > agent_oxide directly. Framework changes happen in the agent_oxide repo,
 > then get published and the version bumped here; `AGENT_OXIDE.md` there is
@@ -65,7 +65,7 @@ Environment (loaded via `dotenvy` from `.env`, see `.env.example`):
   façade — `RuntimeCommand`s into a driver task, `AgentEvent`s out, and
   sync façade methods (`save_thread`, `load_skill`, `approve_plan`, …).
   The framework is the **`agent_oxide`** crate from crates.io (single
-  umbrella crate — `agent_oxide = "0.6.1"` in `crates/loomis-core/Cargo.toml`);
+  umbrella crate — `agent_oxide = "0.7.0"` in `crates/loomis-core/Cargo.toml`);
   its source lives in the sibling repo at `../agent_oxide/` — see
   `AGENT_OXIDE.md` there for library architecture (ReAct loop, hooks,
   sandbox, compaction, persistence, skills, agent-kit).
@@ -83,16 +83,17 @@ sync traits for dyn-dispatch; keep async work in dedicated components.
 loomis/                        # this repo — the application
 ├── Cargo.toml                 # [workspace] — members = ["crates/*", "bins/*"]
 ├── crates/loomis-core/        # Agent core — UI-agnostic, depends on agent_oxide
-│   ├── Cargo.toml             # agent_oxide = "0.6.1" (crates.io) + tokio/serde/schemars/…
+│   ├── Cargo.toml             # agent_oxide = "0.7.0" (crates.io) + tokio/serde/schemars/…
 │   ├── prompts/               # system.md, plan_mode.md, init.md (include_str!-ed)
 │   ├── skills/                # skill-generator.md (seeded on first run)
+│   ├── subagents/             # investigator.md (seeded on first run)
 │   └── src/
 │       ├── lib.rs             # Public façade: Runtime + UI-agnostic re-exports
 │       ├── runtime.rs         # Runtime/RuntimeCommand/UiState + driver task
 │       ├── config.rs          # CoreConfig — build options for Runtime::build
 │       ├── app.rs             # Private assembly (tools + hooks + sandbox wiring)
-│       ├── hooks/             # plan_mode, profile, skill, system_prompt, todo hooks
-│       ├── tools/             # read/write/edit/shell/glob/grep/ls/… 14 tools
+│       ├── hooks/             # plan_mode, profile, system_prompt, todo hooks
+│       ├── tools/             # read/write/edit/shell/glob/grep/ls/… 12 tools (+ framework SkillTool + subagent tools)
 │       ├── shell_util.rs      # Shared shell output formatting (ShellTool + !command)
 │       └── user_shell.rs      # !command execution via ShellRunner (30s watchdog)
 ├── bins/loomis/               # Pure binary — TUI only, no agent_oxide
@@ -105,14 +106,14 @@ agent_oxide/                   # sibling repo — the framework (open source)
 ├── Cargo.toml                 # [package] agent_oxide + [workspace] agent_oxide-macros
 ├── src/                       # Single crate — core/ + extensions/ modules
 │   ├── core/                  # provider, deepseek, memory, tools, engine, util
-│   └── extensions/            # agent_kit, hooks, observability, persistence,
+│   └── extensions/            # agent_kit, compact, observability, persistence,
 │                              # sandbox, skills, subagent
 ├── agent_oxide-macros/        # Proc macros — #[derive(Agent)], #[agent_impl], #[tool]
 └── docs/                      # Framework guides (beginner, senior, sandbox-architecture, agent-kit)
 ```
 
 Dependency direction: `bins/loomis` → `loomis-core` → `agent_oxide` (from
-crates.io, `agent_oxide = "0.6.1"` in `crates/loomis-core/Cargo.toml`).
+crates.io, `agent_oxide = "0.7.0"` in `crates/loomis-core/Cargo.toml`).
 Nothing in `agent_oxide` depends on this repo. To change framework code,
 work in the agent_oxide repo, publish, and bump the version here. To change
 agent behavior (tools/hooks/assembly), work in `crates/loomis-core`.
@@ -162,12 +163,12 @@ Key `AgentEvent` variants: `RunStarted`, `Token`/`ReasoningToken`,
   `streaming`, `pending_hints`. loomis-core's assembly uses this (999 steps,
   3 retries, streaming on).
 
-### Two-tier compaction (hooks crate)
+### Two-tier compaction (compact module)
 
 Both run in `on_llm_start()`:
 
 1. **MicroCompact** — clears old tool outputs in-place for `read`, `shell`,
-   `grep`, `glob`, `edit`, `write`, `ls`, keeping the most recent 10 per
+   `grep`, `glob`, `edit`, `write`, `ls`, keeping the most recent 15 per
    tool. Cleared outputs are replaced by a contextual placeholder
    (`[Cleared: read src/fs.rs:10-59]`) parsed from the tool-call arguments,
    falling back to `[Old tool result content cleared]` when unparseable.
@@ -177,7 +178,7 @@ Both run in `on_llm_start()`:
    them via the flash model through `engine::block_on`, inserts the summary
    as a System message.
 
-Key constants in `agent_oxide/src/extensions/hooks/`:
+Key constants in `agent_oxide/src/extensions/compact/`:
 `DEFAULT_COMPACT_TOKEN_LIMIT`, `DEFAULT_COMPACT_CHAR_LIMIT`,
 `DEFAULT_KEEP_LAST_N`, `DEFAULT_KEEP_RECENT_TOOL_OUTPUTS`.
 
@@ -201,7 +202,7 @@ Hooks run in registration order:
 1. `SystemPromptHook` — seed system prompts on run start
 2. `ObservabilityHook` — full-chain trace event collection
 3. `PersistenceHook` — save conversation after each run
-4. `SkillHook` — maintain `[SKILL: ...]` System messages
+4. `SkillHook` — maintain `[SKILL]` System messages (framework `skills::SkillHook`)
 5. `PlanModeHook` — plan-mode filtering + prompt injection (registered after
    Skill so toggling `/plan` only invalidates the cache prefix past the
    stable system prompt + skills)
@@ -216,7 +217,7 @@ Hooks run in registration order:
 9. `TodoListHook` — maintain `[TODO]` System message — the most volatile
    injector; registered last so it lands at the very tail of the System
    block (after `[COMPACT_SUMMARY]`, hugging the history). All injectors use
-   `insert_before_history` (from the `hooks` crate), never `insert(0, …)`,
+   `insert_before_history` (from `agent_oxide::util`), never `insert(0, …)`,
    to avoid invalidating the prompt-cache prefix
 10. `SandboxHook` — security sandbox
 
@@ -227,22 +228,25 @@ their messages survive; SandboxHook runs last so it sees the final tool call.
 
 `/plan` toggles read-only mode (`PlanModeHook`, position 5). Allowed: `read`,
 `ls`, `glob`, `grep`, `calculator`, `ask_user_question`, `todo`,
-`task`/subagent, `enter_plan_mode`, `exit_plan_mode`, `write` (only to
-`.loomis/plan.md`). Blocked: `edit`, `shell`, `write` elsewhere. `/approve`
-exits plan mode and archives the plan to `.loomis/plan/<summary>.md`.
+read-only subagent tools (subagents whose declared tool set is a subset of
+read/ls/glob/grep/calculator), `enter_plan_mode`, `exit_plan_mode`, `write`
+(only to `.loomis/plan.md`). Blocked: `edit`, `shell`, `write` elsewhere.
+`/approve` exits plan mode and archives the plan to
+`.loomis/plan/<summary>.md`.
 
 ### Skills
 
 `.md` files (YAML frontmatter + body) discovered at startup from
 `<workspace>/.loomis/skills/` and `~/.loomis/skills/`; a `skill-generator.md`
 is seeded on first run. Format: `---\nname: my-skill\ndescription: one
-line\n---\n\n# Body`. Three components: `SkillRegistry` (skills crate,
-discovery/parse), `SkillTool` (loomis-core — the LLM-facing `skill(name=...)`
-tool, writes to `ActiveSkills`), `SkillHook` (loomis-core — injects
-`[SKILL: name]` System messages via remove-then-reinsert). `ActiveSkills`
+line\n---\n\n# Body`. Three framework components: `SkillRegistry` (skills
+crate, discovery/parse), `SkillTool` (the LLM-facing `skill(name=...)`
+tool, writes to `ActiveSkills`), `SkillHook` (injects `[SKILL]` System
+messages via remove-then-reinsert). `ActiveSkills`
 (`Arc<RwLock<HashMap<String, String>>>`) is shared between frontend,
 SkillTool, and SkillHook. `/skill <name>` loads one manually (via
-`Runtime::load_skill`).
+`Runtime::load_skill`). The system prompt lists skills via
+`SkillRegistry::system_prompt_section()`.
 
 ### User Profiling
 
@@ -271,8 +275,11 @@ A `[PROFILE]` System message is injected at the tail of the System block by
   then shares the output with the agent via `ToolCall { origin: User }`.
 - **Persistence**: auto-saves to `.loomis/threads/{name}.json` + `.md` after
   each turn; `/resume` reloads.
-- **Subagent**: `SubagentTool<C>` wraps a child `Agent` with a filtered tool
-  set (config: model, max_steps, timeout_secs).
+- **Subagent**: Markdown-defined subagents — `*.md` files (YAML frontmatter +
+  body) in `<workspace>/.loomis/subagents/` and `~/.loomis/subagents/`, each
+  becoming a tool named after its `name` field; `investigator.md` (read-only
+  tools: read/ls/glob/grep/calculator) is seeded on first run, equivalent to
+  the pre-0.7.0 `task` tool. `model` falls back to the flash model.
 - **Observability**: `ObservabilityHook` writes `TraceEvent`s to a shared
   `Arc<TraceStore>`; events also flow via `tracing` to
   `.loomis/logs/loomis.log` (daily rotation). Lock-free `RunMetrics` atomics
@@ -281,8 +288,8 @@ A `[PROFILE]` System message is injected at the tail of the System block by
 ### Runtime artifacts (`.loomis/` in the workspace)
 
 `config.toml` (sandbox policy), `threads/` (saved conversations),
-`plan.md` + `plan/` (plan mode), `profile.json`, `skills/`,
-`logs/loomis.log`, `audit.jsonl` (sandbox audit).
+`plan.md` + `plan/` (plan mode), `profile.json`, `skills/`, `subagents/`
+(subagent definitions), `logs/loomis.log`, `audit.jsonl` (sandbox audit).
 
 ### TUI (`bins/loomis/src/tui/`)
 

@@ -104,7 +104,7 @@ impl EnterPlanModeTool {
             "Plan mode activated. You are now in read-only research and planning mode.\n\
              Plan file: {}\n\
              Allowed tools: read, glob, grep, ls, calculator, ask_user_question, \
-             todo, task/subagent, write (plan file only).\n\
+             todo, read-only subagent tools, write (plan file only).\n\
              Blocked tools: edit, shell.\n\
              On approval, plans are automatically archived to .loomis/plan/.\n\
              When your plan is ready, call exit_plan_mode to present it for approval.",

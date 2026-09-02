@@ -3,6 +3,7 @@
 //! All ratatui drawing for the three-panel layout: chat area, input area,
 //! and status bar.
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
 use ratatui::Frame;
@@ -133,7 +134,13 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
         .messages
         .iter()
         .flat_map(|msg| {
-            message_to_lines(msg, text_width, app.intervene_selection, app.spinner_frame)
+            message_to_lines(
+                msg,
+                text_width,
+                app.intervene_selection,
+                app.spinner_frame,
+                &app.subagent_names,
+            )
         })
         .collect();
     let all_lines = wrap_to_width(raw_lines, text_width);
@@ -266,12 +273,13 @@ fn draw_chat(frame: &mut Frame, area: Rect, app: &mut App) {
 ///
 /// Each message gets a dim timestamp prefix on its first line. Tool calls
 /// show the tool name prominently with args/output on a separate dim line.
-fn message_to_lines(
-    msg: &ChatMessage,
+fn message_to_lines<'a>(
+    msg: &'a ChatMessage,
     area_width: u16,
     intervene_selection: Option<usize>,
     spinner_frame: usize,
-) -> Vec<Line<'_>> {
+    subagent_names: &HashSet<String>,
+) -> Vec<Line<'a>> {
     // ── Timestamp style (shared across all variants) ───────────────
     let ts_style = theme::ts_style();
 
@@ -379,7 +387,7 @@ fn message_to_lines(
                         // `spinner_frame` every SPINNER_INTERVAL_MS.
                         let spinner_icon =
                             theme::SPINNER_FRAMES[spinner_frame % theme::SPINNER_FRAMES.len()];
-                        let resource = tool_resource_summary(name, args);
+                        let resource = tool_resource_summary(name, args, subagent_names);
                         let mut header_spans = vec![
                             Span::styled(format!("{timestamp} "), ts_style),
                             Span::styled(
@@ -742,7 +750,14 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
 ///
 /// Returns `None` when args are empty, parse fails, or the tool name is
 /// unrecognised — the caller falls back to the current format.
-fn tool_resource_summary(name: &str, args_json: &str) -> Option<String> {
+///
+/// `subagent_names` holds the registered subagent tool names (definition
+/// names) — any of them renders its `description` argument.
+fn tool_resource_summary(
+    name: &str,
+    args_json: &str,
+    subagent_names: &HashSet<String>,
+) -> Option<String> {
     if args_json.is_empty() {
         return None;
     }
@@ -780,8 +795,8 @@ fn tool_resource_summary(name: &str, args_json: &str) -> Option<String> {
         // Echo
         "echo" => obj.get("text")?.as_str()?.to_string(),
 
-        // Subagent / task
-        "subagent" | "task" => obj.get("description")?.as_str()?.to_string(),
+        // Subagent tools (definition-named) — show the task description.
+        _ if subagent_names.contains(name) => obj.get("description")?.as_str()?.to_string(),
 
         // Unknown tool — no summary
         _ => return None,
@@ -2222,10 +2237,16 @@ mod tests {
 
     // ── tool_resource_summary tests ──────────────────────────────
 
+    /// Call [`tool_resource_summary`] with no subagents registered — the
+    /// fixed-tool tests don't care about subagent names.
+    fn summary(name: &str, args_json: &str) -> Option<String> {
+        tool_resource_summary(name, args_json, &HashSet::new())
+    }
+
     #[test]
     fn test_tool_resource_summary_read() {
         assert_eq!(
-            tool_resource_summary("read", r#"{"file_path": "src/main.rs"}"#),
+            summary("read", r#"{"file_path": "src/main.rs"}"#),
             Some("src/main.rs".into())
         );
     }
@@ -2233,7 +2254,7 @@ mod tests {
     #[test]
     fn test_tool_resource_summary_shell() {
         assert_eq!(
-            tool_resource_summary("shell", r#"{"command": "cargo build", "timeout_secs": 60}"#),
+            summary("shell", r#"{"command": "cargo build", "timeout_secs": 60}"#),
             Some("cargo build".into())
         );
     }
@@ -2241,7 +2262,7 @@ mod tests {
     #[test]
     fn test_tool_resource_summary_grep() {
         assert_eq!(
-            tool_resource_summary(
+            summary(
                 "grep",
                 r#"{"pattern": "fn main", "path_glob": "src/**/*.rs"}"#
             ),
@@ -2251,29 +2272,23 @@ mod tests {
 
     #[test]
     fn test_tool_resource_summary_ls_with_path() {
-        assert_eq!(
-            tool_resource_summary("ls", r#"{"path": "src/"}"#),
-            Some("src/".into())
-        );
+        assert_eq!(summary("ls", r#"{"path": "src/"}"#), Some("src/".into()));
     }
 
     #[test]
     fn test_tool_resource_summary_ls_without_path() {
-        assert_eq!(tool_resource_summary("ls", r#"{}"#), Some("root".into()));
+        assert_eq!(summary("ls", r#"{}"#), Some("root".into()));
     }
 
     #[test]
     fn test_tool_resource_summary_ls_null_path() {
-        assert_eq!(
-            tool_resource_summary("ls", r#"{"path": null}"#),
-            Some("root".into())
-        );
+        assert_eq!(summary("ls", r#"{"path": null}"#), Some("root".into()));
     }
 
     #[test]
     fn test_tool_resource_summary_calculator() {
         assert_eq!(
-            tool_resource_summary("calculator", r#"{"expression": "2 + 3 * 4"}"#),
+            summary("calculator", r#"{"expression": "2 + 3 * 4"}"#),
             Some("2 + 3 * 4".into())
         );
     }
@@ -2281,7 +2296,7 @@ mod tests {
     #[test]
     fn test_tool_resource_summary_echo() {
         assert_eq!(
-            tool_resource_summary("echo", r#"{"text": "hello world"}"#),
+            summary("echo", r#"{"text": "hello world"}"#),
             Some("hello world".into())
         );
     }
@@ -2289,7 +2304,7 @@ mod tests {
     #[test]
     fn test_tool_resource_summary_todo() {
         assert_eq!(
-            tool_resource_summary(
+            summary(
                 "todo",
                 r#"{"todos": [{"content": "a", "status": "pending", "active_form": "A"}]}"#
             ),
@@ -2300,31 +2315,31 @@ mod tests {
     #[test]
     fn test_tool_resource_summary_todo_multiple() {
         assert_eq!(
-            tool_resource_summary("todo", r#"{"todos": [{}, {}, {}]}"#),
+            summary("todo", r#"{"todos": [{}, {}, {}]}"#),
             Some("3 items".into())
         );
     }
 
     #[test]
     fn test_tool_resource_summary_empty_args() {
-        assert_eq!(tool_resource_summary("read", ""), None);
+        assert_eq!(summary("read", ""), None);
     }
 
     #[test]
     fn test_tool_resource_summary_malformed_json() {
-        assert_eq!(tool_resource_summary("read", "not json"), None);
+        assert_eq!(summary("read", "not json"), None);
     }
 
     #[test]
     fn test_tool_resource_summary_unknown_tool() {
-        assert_eq!(tool_resource_summary("unknown_tool", r#"{"x": "y"}"#), None);
+        assert_eq!(summary("unknown_tool", r#"{"x": "y"}"#), None);
     }
 
     #[test]
     fn test_tool_resource_summary_truncation() {
         let long = "a".repeat(50);
         let json = format!(r#"{{"file_path": "{long}"}}"#);
-        let result = tool_resource_summary("read", &json);
+        let result = summary("read", &json);
         assert!(result.is_some());
         let result = result.unwrap();
         assert!(result.len() < 50);
@@ -2334,7 +2349,7 @@ mod tests {
     #[test]
     fn test_tool_resource_summary_write() {
         assert_eq!(
-            tool_resource_summary(
+            summary(
                 "write",
                 r##"{"file_path": "output.md", "content": "# Hello"}"##
             ),
@@ -2345,19 +2360,35 @@ mod tests {
     #[test]
     fn test_tool_resource_summary_glob() {
         assert_eq!(
-            tool_resource_summary("glob", r#"{"pattern": "**/*.rs"}"#),
+            summary("glob", r#"{"pattern": "**/*.rs"}"#),
             Some("**/*.rs".into())
         );
     }
 
     #[test]
     fn test_tool_resource_summary_subagent() {
+        let subagents: HashSet<String> = ["investigator".to_string()].into();
         assert_eq!(
             tool_resource_summary(
-                "subagent",
-                r#"{"description": "search for bugs", "prompt": "..."}"#
+                "investigator",
+                r#"{"description": "search for bugs", "prompt": "..."}"#,
+                &subagents
             ),
             Some("search for bugs".into())
+        );
+    }
+
+    #[test]
+    fn test_tool_resource_summary_unknown_subagent_name() {
+        // A name not in the registered set is not treated as a subagent.
+        let subagents: HashSet<String> = ["investigator".to_string()].into();
+        assert_eq!(
+            tool_resource_summary(
+                "other_subagent",
+                r#"{"description": "x", "prompt": "y"}"#,
+                &subagents
+            ),
+            None
         );
     }
 }

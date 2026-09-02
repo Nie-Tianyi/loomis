@@ -11,6 +11,7 @@
 //! | [`super::input`] | `handle_key()`, slash commands, shell confirmation |
 //! | `app` (here) | `App` struct + event application + tests |
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -71,6 +72,9 @@ pub struct App {
     pub model: String,
     pub memory: SharedMemory,
     pub tool_names: Vec<String>,
+    /// Names of the registered subagent tools (definition names) — used
+    /// to render subagent tool summaries in the chat area.
+    pub subagent_names: HashSet<String>,
     /// Shared todo list — read-only from the TUI side (written by TodoTool).
     pub todos: Arc<RwLock<Vec<TodoItem>>>,
     /// Workspace root directory for `!` shell commands.
@@ -177,6 +181,7 @@ impl App {
         let UiState {
             memory,
             tool_names,
+            subagent_names,
             todos,
             trace_store,
             plan_mode,
@@ -202,6 +207,7 @@ impl App {
             model,
             memory,
             tool_names,
+            subagent_names: subagent_names.into_iter().collect(),
             todos,
             workspace_root,
             history: Vec::new(),

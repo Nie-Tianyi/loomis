@@ -10,9 +10,9 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agent-oxide-macros"
-version = "0.6.2"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7c3eefbb5281767218c84f1c51a9cc644037815da9286f44fc126ab55cca4f1"
+checksum = "94957a975bebd21941b4c8911d8aa4f739f5df6f5cff9310f2eb4e2129a5940f"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -21,9 +21,9 @@ dependencies = [
 
 [[package]]
 name = "agent_oxide"
-version = "0.6.2"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6eb9506a006bb25823a67ab24536e28576ae24a454dd4093db329bae11b263d0"
+checksum = "42eac90929769477519642e69bfc8bed8d8f31f2c68bad929786dea4c8416d66"
 dependencies = [
  "agent-oxide-macros",
  "futures-core",

@@ -10,6 +10,7 @@
 //! Uses the same patterns as [`TodoListHook`] (System message injection) and
 //! [`SandboxHook`] (tool blocking).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use agent_oxide::engine::AgentHook;
 use agent_oxide::memory::SharedMemory;
 use agent_oxide::provider::{Message, Role, ToolCall};
+use agent_oxide::subagent::SubagentRegistry;
 
 use crate::hooks::insert_before_history;
 
@@ -45,6 +47,15 @@ impl Default for PlanModeState {
 /// Follows the same convention as [`TODO_MARKER`](crate::tools::TODO_MARKER).
 const PLAN_MODE_MARKER: &str = "[PLAN_MODE]";
 
+/// Tool set a subagent definition may declare and still run in plan mode.
+///
+/// Subagent tool calls bypass the parent's `before_tool_call`, so a
+/// definition declaring `write`/`edit`/`shell` would otherwise let the
+/// LLM mutate the workspace from plan mode. A definition is only allowed
+/// in plan mode when every declared tool is in this set (empty `tools`
+/// — pure-reasoning subagents — is always allowed).
+const PLAN_MODE_SUBAGENT_ALLOWED_TOOLS: &[&str] = &["read", "ls", "glob", "grep", "calculator"];
+
 /// Hook that enforces plan-mode tool restrictions and injects plan-mode
 /// context into the conversation.
 pub struct PlanModeHook {
@@ -57,6 +68,11 @@ pub struct PlanModeHook {
     /// Workspace root, used to resolve relative `file_path` values from
     /// tool-call JSON arguments.
     workspace_root: PathBuf,
+    /// Names of all registered subagent tools (definition names).
+    all_subagent_names: HashSet<String>,
+    /// Subset of [`Self::all_subagent_names`] whose declared tool set is
+    /// plan-mode-safe (every tool ∈ [`PLAN_MODE_SUBAGENT_ALLOWED_TOOLS`]).
+    allowed_subagents: HashSet<String>,
 }
 
 impl PlanModeHook {
@@ -65,18 +81,36 @@ impl PlanModeHook {
     /// `plan_file_path` should be an absolute path (e.g.
     /// `workspace_root/.loomis/plan.md`). It is canonicalized here so
     /// path comparisons in `before_tool_call` are reliable.
+    ///
+    /// `subagent_registry` is snapshotted at construction — subagent
+    /// tools are named after their definition's `name` field, and only
+    /// definitions whose declared tool set is a subset of the plan-mode
+    /// allowlist are callable while plan mode is active.
     pub fn new(
         plan_mode: Arc<PlanModeState>,
         plan_file_path: PathBuf,
         workspace_root: PathBuf,
+        subagent_registry: SubagentRegistry,
     ) -> Self {
         // Best-effort canonicalize at construction. If the file doesn't
         // exist yet, canonicalize the parent and join with the filename.
         let plan_file_path = Self::best_effort_canonicalize(&plan_file_path);
+        let allowed_tools: HashSet<&str> =
+            PLAN_MODE_SUBAGENT_ALLOWED_TOOLS.iter().copied().collect();
+        let mut all_subagent_names = HashSet::new();
+        let mut allowed_subagents = HashSet::new();
+        for def in subagent_registry.list() {
+            all_subagent_names.insert(def.name.clone());
+            if def.tools.iter().all(|t| allowed_tools.contains(t.as_str())) {
+                allowed_subagents.insert(def.name.clone());
+            }
+        }
         Self {
             plan_mode,
             plan_file_path,
             workspace_root,
+            all_subagent_names,
+            allowed_subagents,
         }
     }
 
@@ -127,13 +161,16 @@ impl AgentHook for PlanModeHook {
     /// - `calculator` — quick calculations
     /// - `ask_user_question` — clarifying questions
     /// - `todo` — track planning progress
-    /// - `task` / `subagent` — delegate research (already read-only)
+    /// - subagent tools whose declared tool set is read-only — delegate
+    ///   research
     /// - `write` — **only** when writing to the plan file
     ///
     /// Blocked tools in plan mode:
     /// - `edit` — blocked entirely
     /// - `shell` — blocked entirely
     /// - `write` — blocked unless targeting the plan file
+    /// - subagent tools declaring `write`/`edit`/`shell` — their internal
+    ///   calls bypass this hook, so they must be vetted by declaration
     fn before_tool_call(
         &self,
         _session_id: &str,
@@ -145,6 +182,20 @@ impl AgentHook for PlanModeHook {
 
         let name = tool_call.function.name.as_str();
 
+        // Subagent tools — allow only definitions whose declared tool set
+        // is plan-mode-safe (subagent internal calls never reach this hook).
+        if self.all_subagent_names.contains(name) {
+            if self.allowed_subagents.contains(name) {
+                return Ok(());
+            }
+            tracing::warn!(tool = %name, "Blocked subagent with non-read-only tools while in plan mode");
+            return Err(agent_oxide::engine::AgentError::ToolRejected {
+                name: name.into(),
+                reason: "This subagent has tools not allowed in plan mode (write/edit/shell)."
+                    .into(),
+            });
+        }
+
         match name {
             // Read-only exploration tools — always allowed.
             "read" | "ls" | "glob" | "grep" | "calculator" => Ok(()),
@@ -152,9 +203,6 @@ impl AgentHook for PlanModeHook {
             // Interactive tools — allowed; the LLM may need to ask questions
             // or track progress during planning.
             "ask_user_question" | "todo" => Ok(()),
-
-            // Subagent — already read-only by construction, so it's safe in plan mode.
-            "task" | "subagent" => Ok(()),
 
             // Self-management tools — always allowed so the LLM can enter/exit
             // plan mode autonomously.
@@ -278,10 +326,40 @@ mod tests {
     }
 
     fn make_hook(active: bool, plan_file: &Path, workspace: &Path) -> PlanModeHook {
+        make_hook_with_subagents(active, plan_file, workspace, &[])
+    }
+
+    /// Discover a registry from temp `*.md` definition files — each entry
+    /// is `(name, declared tools)`. The registry owns its data, so the
+    /// temp dir may be dropped after discovery.
+    fn registry_with(defs: &[(&str, &[&str])]) -> SubagentRegistry {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, tools) in defs {
+            let tools_line = if tools.is_empty() {
+                String::new()
+            } else {
+                format!("tools: [{}]\n", tools.join(", "))
+            };
+            std::fs::write(
+                tmp.path().join(format!("{name}.md")),
+                format!("---\nname: {name}\ndescription: Subagent {name}.\n{tools_line}---\nBody."),
+            )
+            .unwrap();
+        }
+        SubagentRegistry::discover(&[tmp.path().to_path_buf()])
+    }
+
+    fn make_hook_with_subagents(
+        active: bool,
+        plan_file: &Path,
+        workspace: &Path,
+        defs: &[(&str, &[&str])],
+    ) -> PlanModeHook {
         PlanModeHook::new(
             make_state(active),
             plan_file.to_path_buf(),
             workspace.to_path_buf(),
+            registry_with(defs),
         )
     }
 
@@ -363,7 +441,12 @@ mod tests {
 
     #[test]
     fn test_all_tools_allowed_when_not_in_plan_mode() {
-        let hook = make_hook(false, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
+        let hook = make_hook_with_subagents(
+            false,
+            Path::new("/ws/.loomis/plan.md"),
+            Path::new("/ws"),
+            &[("investigator", &["read", "grep"])],
+        );
         for (name, args) in [
             ("read", r#"{"file_path":"x"}"#),
             ("write", &make_write_args("src/main.rs")),
@@ -378,7 +461,7 @@ mod tests {
             ("calculator", r#"{"expression":"1+1"}"#),
             ("ask_user_question", r#"{"questions":[]}"#),
             ("todo", r#"{"todos":[]}"#),
-            ("task", r#"{"description":"x","prompt":"y"}"#),
+            ("investigator", r#"{"description":"x","prompt":"y"}"#),
             ("enter_plan_mode", "{}"),
             ("exit_plan_mode", "{}"),
         ] {
@@ -392,9 +475,54 @@ mod tests {
 
     #[test]
     fn test_subagent_allowed_in_plan_mode() {
-        let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
-        let tc = make_tool_call("task", r#"{"description":"research","prompt":"explore"}"#);
+        // Read-only tool set ⊆ plan-mode allowlist → allowed.
+        let hook = make_hook_with_subagents(
+            true,
+            Path::new("/ws/.loomis/plan.md"),
+            Path::new("/ws"),
+            &[("investigator", &["read", "grep"])],
+        );
+        let tc = make_tool_call(
+            "investigator",
+            r#"{"description":"research","prompt":"explore"}"#,
+        );
         assert!(hook.before_tool_call("test", &tc).is_ok());
+    }
+
+    #[test]
+    fn test_subagent_with_shell_blocked_in_plan_mode() {
+        // Declares `shell` — its internal calls bypass this hook, so the
+        // whole subagent must be blocked in plan mode.
+        let hook = make_hook_with_subagents(
+            true,
+            Path::new("/ws/.loomis/plan.md"),
+            Path::new("/ws"),
+            &[("sheller", &["read", "shell"])],
+        );
+        let tc = make_tool_call("sheller", r#"{"description":"x","prompt":"run"}"#);
+        assert!(hook.before_tool_call("test", &tc).is_err());
+    }
+
+    #[test]
+    fn test_subagent_empty_tools_allowed_in_plan_mode() {
+        // Pure-reasoning subagent (no tools) is safe in plan mode.
+        let hook = make_hook_with_subagents(
+            true,
+            Path::new("/ws/.loomis/plan.md"),
+            Path::new("/ws"),
+            &[("thinker", &[])],
+        );
+        let tc = make_tool_call("thinker", r#"{"description":"x","prompt":"think"}"#);
+        assert!(hook.before_tool_call("test", &tc).is_ok());
+    }
+
+    #[test]
+    fn test_unknown_subagent_blocked_in_plan_mode() {
+        // A subagent not present in the snapshot falls through to the
+        // unknown-tool arm — conservative block.
+        let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
+        let tc = make_tool_call("investigator", r#"{"description":"x","prompt":"y"}"#);
+        assert!(hook.before_tool_call("test", &tc).is_err());
     }
 
     // ── System message injection tests ─────────────────────────────────────

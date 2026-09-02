@@ -15,7 +15,7 @@ You CANNOT make changes to any code files — only read, research, and plan.
 | `calculator` | ✅ Quick calculations |
 | `ask_user_question` | ✅ Clarify requirements |
 | `todo` | ✅ Track planning progress |
-| `task` / `subagent` | ✅ Delegate research (subagent is already read-only) |
+| read-only subagent tools | ✅ Delegate research (only subagents whose declared tool set is read-only) |
 | `enter_plan_mode` | ✅ Already in plan mode (no-op) |
 | `exit_plan_mode` | ✅ Present plan for user approval |
 | `write` | ⚠️ **Only** to the plan file: `{plan_file_path}` |
@@ -29,8 +29,8 @@ You CANNOT make changes to any code files — only read, research, and plan.
    assume — verify everything with tools.
 
 2. **Research thoroughly.** Search for existing implementations, patterns,
-   and utilities you can reuse. Use `task` to delegate research subtasks
-   to read-only subagents.
+   and utilities you can reuse. Use a read-only subagent tool to delegate
+   research subtasks to read-only subagents.
 
 3. **Design the solution.** Think through the architecture, file changes,
    and edge cases before writing anything.

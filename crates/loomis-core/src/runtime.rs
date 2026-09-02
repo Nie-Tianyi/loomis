@@ -77,6 +77,8 @@ struct RuntimeInner {
     agent: Arc<Agent<DeepSeekClient>>,
     memory: SharedMemory,
     tool_names: Vec<String>,
+    /// Names of the registered subagent tools (definition names).
+    subagent_names: Vec<String>,
     model: String,
     /// Sending half of the agent-event channel — the agent loop, sandbox
     /// hook, and driver all emit through it.
@@ -128,6 +130,9 @@ pub struct UiState {
     pub model: String,
     pub memory: SharedMemory,
     pub tool_names: Vec<String>,
+    /// Names of the registered subagent tools (definition names) — used
+    /// to render subagent tool summaries.
+    pub subagent_names: Vec<String>,
     pub todos: Arc<RwLock<Vec<TodoItem>>>,
     pub pending_hints: PendingHints,
     pub persistence_config: PersistenceConfig,
@@ -196,6 +201,7 @@ impl Runtime {
             plan_dir,
             skill_registry,
             active_skills,
+            subagent_names,
             shell_filter,
             shell_runner,
         } = kit;
@@ -215,6 +221,7 @@ impl Runtime {
                 agent: Arc::new(agent),
                 memory,
                 tool_names,
+                subagent_names,
                 model,
                 agent_tx,
                 cmd_tx,
@@ -259,6 +266,7 @@ impl Runtime {
             model: self.inner.model.clone(),
             memory: self.inner.memory.clone(),
             tool_names: self.inner.tool_names.clone(),
+            subagent_names: self.inner.subagent_names.clone(),
             todos: self.inner.todos.clone(),
             pending_hints: self.inner.pending_hints.clone(),
             persistence_config: self.inner.persistence_config.clone(),
@@ -388,8 +396,9 @@ impl Runtime {
         // Inject directly into memory for immediate effect. Use
         // insert_before_history so the message lands at the tail of the
         // System block (SkillHook will clean it up and re-insert on the
-        // next on_llm_start).
-        let msg = format!("[SKILL: {}]\n\n{}", skill.name, skill.content);
+        // next on_llm_start). Must use the framework SKILL_MARKER format
+        // so the hook's drain (starts_with "[SKILL]") recognises it.
+        let msg = format!("{}\n\n{}", agent_oxide::skills::SKILL_MARKER, skill.content);
         {
             let mut mem = self.inner.memory.write().expect("memory lock poisoned");
             insert_before_history(&mut mem.messages, Message::new(Role::System, msg));

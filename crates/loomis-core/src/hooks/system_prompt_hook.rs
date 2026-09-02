@@ -16,12 +16,13 @@ use agent_oxide::engine::AgentHook;
 use agent_oxide::memory::SharedMemory;
 use agent_oxide::provider::{Message, Role};
 use agent_oxide::skills::SkillRegistry;
+use agent_oxide::subagent::SubagentRegistry;
 
 /// Marker prefix that identifies core system prompt messages.
 ///
 /// Used for content-based dedup (replaces the previous `AtomicBool` guard —
 /// see [`SystemPromptHook::on_run_start`]) and for selective preservation
-/// across `/new` in frontends.  Follows the same convention as `[SKILL:`,
+/// across `/new` in frontends.  Follows the same convention as `[SKILL]`,
 /// `[PROFILE]`, `[TODO]`, and `[PLAN_MODE]`.
 pub(crate) const SYSPROMPT_MARKER: &str = "[SYSPROMPT]";
 
@@ -44,6 +45,7 @@ pub struct SystemPromptHook {
     workspace_root: PathBuf,
     tool_names: Vec<String>,
     skill_registry: Arc<SkillRegistry>,
+    subagent_registry: Arc<SubagentRegistry>,
 }
 
 impl SystemPromptHook {
@@ -51,11 +53,13 @@ impl SystemPromptHook {
         workspace_root: PathBuf,
         tool_names: Vec<String>,
         skill_registry: Arc<SkillRegistry>,
+        subagent_registry: Arc<SubagentRegistry>,
     ) -> Self {
         Self {
             workspace_root,
             tool_names,
             skill_registry,
+            subagent_registry,
         }
     }
 }
@@ -75,12 +79,16 @@ impl AgentHook for SystemPromptHook {
             return;
         }
 
-        // 1. Main system prompt (dynamic tool list + skill list)
+        // 1. Main system prompt (dynamic tool list + skill list + subagent list)
         mem.push(Message::new(
             Role::System,
             format!(
                 "{SYSPROMPT_MARKER}\n\n{}",
-                build_system_prompt(&self.tool_names, &self.skill_registry)
+                build_system_prompt(
+                    &self.tool_names,
+                    &self.skill_registry,
+                    &self.subagent_registry,
+                )
             ),
         ));
 
@@ -111,31 +119,41 @@ impl AgentHook for SystemPromptHook {
 
 // ── System Prompt ─────────────────────────────────────────────────────────────────
 
-/// Build the main system prompt with tool list and skill list injected dynamically.
+/// Build the main system prompt with tool list, skill list, and subagent
+/// list injected dynamically.
 ///
 /// Loaded from `prompts/system.md` at compile time via `include_str!()`.
-/// `{tool_list}` and `{skill_list}` are dynamic — simple `str::replace` handles them.
-fn build_system_prompt(tool_names: &[String], skill_registry: &SkillRegistry) -> String {
+/// `{tool_list}`, `{skill_list}`, and `{subagent_list}` are dynamic —
+/// simple `str::replace` handles them.
+fn build_system_prompt(
+    tool_names: &[String],
+    skill_registry: &SkillRegistry,
+    subagent_registry: &SubagentRegistry,
+) -> String {
     let tool_list = tool_names
         .iter()
         .map(|n| format!("`{n}`"))
         .collect::<Vec<_>>()
         .join(", ");
 
-    let skill_list = if skill_registry.is_empty() {
-        "  (none available. Define skills as .md files in .loomis/skills/)".to_string()
-    } else {
-        skill_registry
-            .list()
-            .iter()
-            .map(|s| format!("- `{}` — {}", s.name, s.description))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+    // The framework renders the section (with its own "## Available skills"
+    // heading); fall back to an explicit empty section when no skills exist.
+    let skill_list = skill_registry.system_prompt_section().unwrap_or_else(|| {
+        "## Available skills\n\n(none available. Define skills as .md files in .loomis/skills/)"
+            .to_string()
+    });
+
+    let subagent_list = subagent_registry
+        .names()
+        .iter()
+        .map(|n| format!("`{n}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
 
     include_str!("../../prompts/system.md")
         .replace("{tool_list}", &tool_list)
         .replace("{skill_list}", &skill_list)
+        .replace("{subagent_list}", &subagent_list)
 }
 
 // ── Environment Context ─────────────────────────────────────────────────────────
@@ -319,6 +337,7 @@ mod tests {
             PathBuf::from("."),
             vec!["read".to_string(), "write".to_string()],
             Arc::new(SkillRegistry::empty()),
+            Arc::new(SubagentRegistry::empty()),
         )
     }
 
