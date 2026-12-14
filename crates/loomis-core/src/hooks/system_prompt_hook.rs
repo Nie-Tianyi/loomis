@@ -64,8 +64,9 @@ impl SystemPromptHook {
     }
 }
 
+#[agent_oxide::async_trait]
 impl AgentHook for SystemPromptHook {
-    fn on_run_start(&self, _session_id: &str, _user_input: &str, memory: &SharedMemory) {
+    async fn on_run_start(&self, _session_id: &str, _user_input: &str, memory: &SharedMemory) {
         let mut mem = memory.write().expect("memory lock poisoned");
 
         // Content-based dedup: skip if core system prompts are already
@@ -347,12 +348,12 @@ mod tests {
 
     /// All seeded messages must carry the `[SYSPROMPT]` marker so they can
     /// be detected for dedup and selective preservation.
-    #[test]
-    fn seeds_marked_system_prompts_on_empty_memory() {
+    #[tokio::test]
+    async fn seeds_marked_system_prompts_on_empty_memory() {
         let hook = make_hook();
         let memory = make_memory();
 
-        hook.on_run_start("test", "hello", &memory);
+        hook.on_run_start("test", "hello", &memory).await;
 
         let mem = memory.read().unwrap();
         assert!(
@@ -373,8 +374,8 @@ mod tests {
     /// is loaded with `[SYSPROMPT]` messages already present.  The hook must
     /// NOT seed again (the previous `AtomicBool` guard would have reset and
     /// pushed a duplicate set on every restart).
-    #[test]
-    fn skips_when_marker_already_present() {
+    #[tokio::test]
+    async fn skips_when_marker_already_present() {
         let hook = make_hook();
         let memory = make_memory();
 
@@ -396,7 +397,7 @@ mod tests {
             .map(|m| m.content.clone())
             .collect();
 
-        hook.on_run_start("test", "new message", &memory);
+        hook.on_run_start("test", "new message", &memory).await;
 
         let after: Vec<String> = memory
             .read()
@@ -412,12 +413,12 @@ mod tests {
     }
 
     /// Repeated calls in the same process are no-ops too.
-    #[test]
-    fn repeated_calls_do_not_accumulate() {
+    #[tokio::test]
+    async fn repeated_calls_do_not_accumulate() {
         let hook = make_hook();
         let memory = make_memory();
 
-        hook.on_run_start("test", "hello", &memory);
+        hook.on_run_start("test", "hello", &memory).await;
         let first_count = memory
             .read()
             .unwrap()
@@ -432,8 +433,8 @@ mod tests {
             "expected at least two core system prompts"
         );
 
-        hook.on_run_start("test", "again", &memory);
-        hook.on_run_start("test", "and again", &memory);
+        hook.on_run_start("test", "again", &memory).await;
+        hook.on_run_start("test", "and again", &memory).await;
 
         let sysprompt_count = memory
             .read()

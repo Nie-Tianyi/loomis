@@ -44,6 +44,7 @@ impl TodoListHook {
     }
 }
 
+#[agent_oxide::async_trait]
 impl AgentHook for TodoListHook {
     /// Synchronise the `[TODO]` System message with the current shared state.
     ///
@@ -51,7 +52,7 @@ impl AgentHook for TodoListHook {
     /// the next LLM call — all tool results from the previous step are
     /// already committed to memory, so inserting a System message here does
     /// not violate any API ordering constraint.
-    fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
+    async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
         let state = match self.state.read() {
             Ok(s) => s,
             Err(_) => return, // lock poisoned — skip this cycle
@@ -112,13 +113,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_inserts_todo_system_message_when_list_non_empty() {
+    #[tokio::test]
+    async fn test_inserts_todo_system_message_when_list_non_empty() {
         let state = make_state(vec![make_item(1, "pending"), make_item(2, "in_progress")]);
         let memory = make_memory();
         let hook = TodoListHook::new(state);
 
-        hook.on_llm_start("test", &memory);
+        hook.on_llm_start("test", &memory).await;
 
         let mem = memory.read().unwrap();
         let todo_msg = mem
@@ -131,8 +132,8 @@ mod tests {
         assert!(content.contains("Task 2"));
     }
 
-    #[test]
-    fn test_removes_todo_system_message_when_list_empty() {
+    #[tokio::test]
+    async fn test_removes_todo_system_message_when_list_empty() {
         let state = make_state(vec![]);
         let memory = make_memory();
 
@@ -146,7 +147,7 @@ mod tests {
         }
 
         let hook = TodoListHook::new(state);
-        hook.on_llm_start("test", &memory);
+        hook.on_llm_start("test", &memory).await;
 
         let mem = memory.read().unwrap();
         let todo_count = mem
@@ -160,8 +161,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_replaces_existing_todo_message() {
+    #[tokio::test]
+    async fn test_replaces_existing_todo_message() {
         let state = make_state(vec![make_item(1, "completed")]);
         let memory = make_memory();
 
@@ -175,7 +176,7 @@ mod tests {
         }
 
         let hook = TodoListHook::new(state);
-        hook.on_llm_start("test", &memory);
+        hook.on_llm_start("test", &memory).await;
 
         let mem = memory.read().unwrap();
         let todo_count = mem
@@ -205,8 +206,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_inserts_todo_after_system_block_not_at_front() {
+    #[tokio::test]
+    async fn test_inserts_todo_after_system_block_not_at_front() {
         let state = make_state(vec![make_item(1, "pending")]);
         let memory = make_memory();
 
@@ -218,7 +219,7 @@ mod tests {
         }
 
         let hook = TodoListHook::new(state);
-        hook.on_llm_start("test", &memory);
+        hook.on_llm_start("test", &memory).await;
 
         let mem = memory.read().unwrap();
         let todo_idx = mem
@@ -247,8 +248,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_does_not_affect_other_system_messages() {
+    #[tokio::test]
+    async fn test_does_not_affect_other_system_messages() {
         let state = make_state(vec![make_item(1, "pending")]);
         let memory = make_memory();
 
@@ -259,7 +260,7 @@ mod tests {
         }
 
         let hook = TodoListHook::new(state);
-        hook.on_llm_start("test", &memory);
+        hook.on_llm_start("test", &memory).await;
 
         let mem = memory.read().unwrap();
         assert!(
@@ -270,8 +271,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_todo_lands_after_compact_summary() {
+    #[tokio::test]
+    async fn test_todo_lands_after_compact_summary() {
         // Regression: TodoListHook is registered AFTER MacroCompactHook so
         // [TODO] lands at the very tail of the System block, after any
         // [COMPACT_SUMMARY].  A plan update then only invalidates the cache
@@ -293,7 +294,7 @@ mod tests {
         }
 
         let hook = TodoListHook::new(state);
-        hook.on_llm_start("test", &memory);
+        hook.on_llm_start("test", &memory).await;
 
         let mem = memory.read().unwrap();
         let summary_pos = mem

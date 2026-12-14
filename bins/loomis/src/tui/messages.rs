@@ -8,6 +8,13 @@ use std::time::SystemTime;
 
 // ── ChatMessage ──────────────────────────────────────────────────────────────────
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssistantStatus {
+    Streaming,
+    Completed,
+    Interrupted,
+}
+
 /// One display entry in the chat area.
 ///
 /// Each variant maps to a distinct visual style in the UI
@@ -17,7 +24,11 @@ pub enum ChatMessage {
     /// User input — cyan, bold, `>` prefix.
     User { content: String, timestamp: String },
     /// Model text output — white, no prefix. Streamed token-by-token.
-    Assistant { content: String, timestamp: String },
+    Assistant {
+        content: String,
+        timestamp: String,
+        status: AssistantStatus,
+    },
     /// Chain-of-thought reasoning — yellow, dimmed.
     Reasoning { content: String, timestamp: String },
     /// A tool call or user command, either in-progress or completed.

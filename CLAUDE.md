@@ -14,7 +14,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 > `c:/Users/Administrator/RustroverProjects/agent_oxide` (open source, GitHub).
 > This repo is the Loomis application only, in two layers: **`loomis-core`**
 > (UI-agnostic agent core) and **`bins/loomis`** (the TUI, a pure binary).
-> `crates/loomis-core/Cargo.toml` depends on `agent_oxide = "0.7.0"` from
+> `crates/loomis-core/Cargo.toml` depends on `agent_oxide = "0.9.0"` from
 > crates.io; `bins/loomis` depends only on `loomis-core` — never on
 > agent_oxide directly. Framework changes happen in the agent_oxide repo,
 > then get published and the version bumped here; `AGENT_OXIDE.md` there is
@@ -65,7 +65,7 @@ Environment (loaded via `dotenvy` from `.env`, see `.env.example`):
   façade — `RuntimeCommand`s into a driver task, `AgentEvent`s out, and
   sync façade methods (`save_thread`, `load_skill`, `approve_plan`, …).
   The framework is the **`agent_oxide`** crate from crates.io (single
-  umbrella crate — `agent_oxide = "0.7.0"` in `crates/loomis-core/Cargo.toml`);
+  umbrella crate — `agent_oxide = "0.9.0"` in `crates/loomis-core/Cargo.toml`);
   its source lives in the sibling repo at `../agent_oxide/` — see
   `AGENT_OXIDE.md` there for library architecture (ReAct loop, hooks,
   sandbox, compaction, persistence, skills, agent-kit).
@@ -74,8 +74,8 @@ Environment (loaded via `dotenvy` from `.env`, see `.env.example`):
   the TUI never touches the framework directly). All agent logic lives in
   `loomis-core`; this crate is pure presentation + event loop.
 
-Uses native async fn in traits (RPITIT) — do NOT use `async-trait`. Prefer
-sync traits for dyn-dispatch; keep async work in dedicated components.
+Use native RPITIT for generic providers. For dynamically dispatched hooks,
+use `#[agent_oxide::async_trait]` when overriding async methods.
 
 ### Repo structure
 
@@ -83,7 +83,7 @@ sync traits for dyn-dispatch; keep async work in dedicated components.
 loomis/                        # this repo — the application
 ├── Cargo.toml                 # [workspace] — members = ["crates/*", "bins/*"]
 ├── crates/loomis-core/        # Agent core — UI-agnostic, depends on agent_oxide
-│   ├── Cargo.toml             # agent_oxide = "0.7.0" (crates.io) + tokio/serde/schemars/…
+│   ├── Cargo.toml             # agent_oxide = "0.9.0" (crates.io) + tokio/serde/schemars/…
 │   ├── prompts/               # system.md, plan_mode.md, init.md (include_str!-ed)
 │   ├── skills/                # skill-generator.md (seeded on first run)
 │   ├── subagents/             # investigator.md (seeded on first run)
@@ -113,7 +113,7 @@ agent_oxide/                   # sibling repo — the framework (open source)
 ```
 
 Dependency direction: `bins/loomis` → `loomis-core` → `agent_oxide` (from
-crates.io, `agent_oxide = "0.7.0"` in `crates/loomis-core/Cargo.toml`).
+crates.io, `agent_oxide = "0.9.0"` in `crates/loomis-core/Cargo.toml`).
 Nothing in `agent_oxide` depends on this repo. To change framework code,
 work in the agent_oxide repo, publish, and bump the version here. To change
 agent behavior (tools/hooks/assembly), work in `crates/loomis-core`.
@@ -145,14 +145,14 @@ Key `AgentEvent` variants: `RunStarted`, `Token`/`ReasoningToken`,
   must define an inherent
   `execute_stream(&self, args: ArgsType) -> Result<ProgressStream, ToolError>`.
   JSON Schema is lazily derived from `ArgsType` via `schemars`.
-- **`AgentHook`** (engine): **9** lifecycle callbacks, all default no-ops.
+- **`AgentHook`** (engine): **10** lifecycle callbacks, all default no-ops.
   Naming convention: `on_<event>` = observe only; `before_<action>` = can
   block by returning `Err`; `after_<action>` = observe result.
   Callbacks: `on_run_start`, `on_run_finish`, `on_step_start`, `on_llm_start`,
   `on_llm_end`, `on_llm_error`, `before_tool_call`, `after_tool_call`,
-  `on_tool_failed`. Hooks run in registration order. For async work inside
-  sync hooks (e.g. LLM summarisation), use `engine::block_on` — a bare
-  `Handle::block_on` panics on tokio worker threads.
+  `on_tool_failed`, `on_tool_rejected`.
+  The engine awaits `on_run_start`, `on_llm_start` and `on_run_finish` in registration order.
+  The other seven callbacks are synchronous. Release lock guards before awaiting I/O.
 
 ### AgentBuilder vs EngineContextBuilder
 
@@ -174,8 +174,8 @@ Both run in `on_llm_start()`:
    falling back to `[Old tool result content cleared]` when unparseable.
 2. **MacroCompact** — checks `prompt_tokens` from the previous response
    (`Memory::last_usage`) against a **token** threshold (default 1,000,000).
-   When over: drains old non-System messages (keeping last 10), summarises
-   them via the flash model through `engine::block_on`, inserts the summary
+   When over: snapshots old non-System messages (keeping last 10), summarises
+   them via the flash model using `.await`, inserts the summary
    as a System message.
 
 Key constants in `agent_oxide/src/extensions/compact/`:

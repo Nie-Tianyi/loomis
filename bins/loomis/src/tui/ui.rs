@@ -19,7 +19,7 @@ use super::app::App;
 use super::keyboard::{cancel_shortcut_label, copy_shortcut_label};
 use super::markdown::render_markdown;
 use super::messages::{
-    ChatMessage, SLASH_COMMANDS, SlashCompletionState, ThreadPicker, ToolCallState,
+    AssistantStatus, ChatMessage, SLASH_COMMANDS, SlashCompletionState, ThreadPicker, ToolCallState,
 };
 use super::theme;
 use super::welcome;
@@ -309,8 +309,21 @@ fn message_to_lines<'a>(
             lines
         }
 
-        ChatMessage::Assistant { content, timestamp } => {
+        ChatMessage::Assistant {
+            content,
+            timestamp,
+            status,
+        } => {
             let mut lines = render_markdown(content, area_width);
+            if *status == AssistantStatus::Interrupted {
+                lines.insert(
+                    0,
+                    Line::styled(
+                        "Assistant [Interrupted]",
+                        Style::default().fg(theme::WARNING).bold(),
+                    ),
+                );
+            }
             // Prepend timestamp to the first rendered line
             if let Some(first) = lines.first_mut() {
                 let mut spans = vec![Span::styled(format!("{timestamp} "), ts_style)];
@@ -956,6 +969,11 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(theme::BORDER_CONFIRM),
             " Confirm Shell ".to_string(),
         )
+    } else if app.finishing {
+        (
+            Style::default().fg(theme::BORDER_INPUT),
+            format!(" {spinner_icon} Finishing "),
+        )
     } else if plan_active && app.streaming {
         (
             Style::default().fg(theme::BORDER_PLAN),
@@ -1029,7 +1047,11 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) {
         vec![
             Line::from(Span::raw(" ")),
             Line::from(Span::styled(
-                " Type to inject a hint while the agent is running. Enter to send.",
+                if app.finishing {
+                    " You can draft your next message. Press Enter once the run finishes."
+                } else {
+                    " Type to inject a hint while the agent is running. Enter to send."
+                },
                 theme::hint_style(),
             )),
         ]
@@ -1567,6 +1589,8 @@ fn build_status_content(app: &App) -> (Vec<Span<'static>>, String, String) {
     // than recall) — the bindings that matter in the current state.
     let right = if app.has_pending_intervene() {
         " ↑↓ nav · Enter select · Esc cancel  ".to_string()
+    } else if app.finishing {
+        "Esc cancel · Draft preserved  ".to_string()
     } else if app.streaming {
         format!(
             "Esc cancel · Enter inject{}  ",
@@ -1711,6 +1735,11 @@ fn estimate_lines(msg: &ChatMessage, width: u16) -> usize {
         ChatMessage::User { content, .. } => {
             format!("> {content}")
         }
+        ChatMessage::Assistant {
+            content,
+            status: AssistantStatus::Interrupted,
+            ..
+        } => format!("Assistant [Interrupted]\n{content}"),
         ChatMessage::Assistant { content, .. } => content.clone(),
         ChatMessage::Reasoning { content, .. } => content.clone(),
         ChatMessage::ToolCall {
@@ -1802,8 +1831,27 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_answer_keeps_text_and_warning() {
+        let msg = ChatMessage::Assistant {
+            status: AssistantStatus::Interrupted,
+            content: "partial".into(),
+            timestamp: ts(),
+        };
+        let lines = message_to_lines(&msg, 80, None, 0, &HashSet::new());
+        assert!(lines[0].to_string().contains("[Interrupted]"));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.to_string().contains("partial")),
+            "{lines:?}"
+        );
+        assert_eq!(estimate_lines(&msg, 80), 2);
+    }
+
+    #[test]
     fn test_estimate_lines_empty() {
         let msg = ChatMessage::Assistant {
+            status: AssistantStatus::Completed,
             content: String::new(),
             timestamp: ts(),
         };
@@ -1822,6 +1870,7 @@ mod tests {
     #[test]
     fn test_estimate_lines_newlines() {
         let msg = ChatMessage::Assistant {
+            status: AssistantStatus::Completed,
             content: "line1\nline2\nline3".into(),
             timestamp: ts(),
         };
@@ -1831,6 +1880,7 @@ mod tests {
     #[test]
     fn test_estimate_lines_wrapping() {
         let msg = ChatMessage::Assistant {
+            status: AssistantStatus::Completed,
             content: "a".repeat(200),
             timestamp: ts(),
         };
@@ -1843,6 +1893,7 @@ mod tests {
         // Chinese characters are 2 columns wide but 3 bytes each in UTF-8.
         // 10 Chinese chars = 30 bytes but 20 columns wide.
         let msg = ChatMessage::Assistant {
+            status: AssistantStatus::Completed,
             content: "你好世界你好世界你好世界你好世界你好世界".into(), // 20 chars, 60 bytes, 40 cols
             timestamp: ts(),
         };

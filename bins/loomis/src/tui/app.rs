@@ -24,7 +24,7 @@ use loomis_core::{
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
 
-use super::messages::{ChatMessage, SelectionState, ToolCallState};
+use super::messages::{AssistantStatus, ChatMessage, SelectionState, ToolCallState};
 use super::paste::PasteStore;
 
 // ── App ──────────────────────────────────────────────────────────────────────────
@@ -60,6 +60,8 @@ pub struct App {
 
     // ── Agent status ──
     pub streaming: bool,
+    /// A result arrived, but the engine is still awaiting finish hooks.
+    pub(super) finishing: bool,
     /// When the current agent run started — `Some` while streaming.
     /// Drives the elapsed-time readout in the status bar.
     pub run_started_at: Option<Instant>,
@@ -163,6 +165,8 @@ pub struct App {
     /// The last input submitted to the agent — enables Ctrl+R retry
     /// after a failed run (Nielsen #9: recover from errors).
     pub last_submitted_input: Option<String>,
+    /// First pending display fragment, including provisional tool announcements.
+    pub(super) pending_output: Option<usize>,
 }
 
 impl App {
@@ -201,6 +205,7 @@ impl App {
             scroll_offset: 0,
             auto_scroll: true,
             streaming: false,
+            finishing: false,
             run_started_at: None,
             spinner_frame: 0,
             last_spinner_tick: Instant::now(),
@@ -234,6 +239,7 @@ impl App {
             runtime,
             pending_shell_confirm: None,
             last_submitted_input: None,
+            pending_output: None,
         }
     }
 }
@@ -243,6 +249,29 @@ impl App {
 // ── Event Application ────────────────────────────────────────────────────────────
 
 impl App {
+    fn settle_output(&mut self, outcome: AssistantStatus) {
+        let Some(start) = self.pending_output.take() else {
+            return;
+        };
+        for message in self.messages.iter_mut().skip(start) {
+            match message {
+                ChatMessage::Assistant { status, .. } if *status == AssistantStatus::Streaming => {
+                    *status = outcome;
+                }
+                ChatMessage::ToolCall {
+                    origin: CallOrigin::Llm,
+                    state,
+                    ..
+                } if outcome == AssistantStatus::Interrupted
+                    && matches!(state, ToolCallState::Running) =>
+                {
+                    *state = ToolCallState::Error("Interrupted before execution".into());
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Streams an [`AgentEvent`] into the display state.
     ///
     /// This is called from the main event loop via `try_recv` — it processes
@@ -251,16 +280,21 @@ impl App {
         match event {
             // ── Run lifecycle ────────────────────────────────────────
             AgentEvent::RunStarted { .. } => {
+                self.settle_output(AssistantStatus::Interrupted);
                 self.streaming = true;
+                self.finishing = false;
                 self.run_started_at = Some(Instant::now());
             }
 
             AgentEvent::RunCompleted { .. } => {
-                self.streaming = false;
+                self.settle_output(AssistantStatus::Completed);
+                self.finishing = true;
                 self.run_started_at = None;
             }
 
             AgentEvent::RunFailed { error } => {
+                self.settle_output(AssistantStatus::Interrupted);
+                self.finishing = true;
                 self.selection = None;
                 self.run_started_at = None;
                 let content = format!(
@@ -274,6 +308,8 @@ impl App {
             }
 
             AgentEvent::Cancelled => {
+                self.settle_output(AssistantStatus::Interrupted);
+                self.finishing = false;
                 self.selection = None;
                 self.run_started_at = None;
                 self.messages.push(ChatMessage::System {
@@ -283,12 +319,19 @@ impl App {
             }
 
             // ── LLM output ───────────────────────────────────────────
+            AgentEvent::Token(text) if text.is_empty() => {}
             AgentEvent::Token(text) => match self.messages.last_mut() {
-                Some(ChatMessage::Assistant { content, .. }) => {
+                Some(ChatMessage::Assistant {
+                    content,
+                    status: AssistantStatus::Streaming,
+                    ..
+                }) => {
                     content.push_str(&text);
                 }
                 _ => {
+                    self.pending_output.get_or_insert(self.messages.len());
                     self.messages.push(ChatMessage::Assistant {
+                        status: AssistantStatus::Streaming,
                         content: text,
                         timestamp: ChatMessage::now_timestamp(),
                     });
@@ -309,6 +352,7 @@ impl App {
 
             // ── Tool lifecycle ───────────────────────────────────────
             AgentEvent::ToolCallStart { id, name } => {
+                self.pending_output.get_or_insert(self.messages.len());
                 self.selection = None;
                 self.messages.push(ChatMessage::ToolCall {
                     id,
@@ -327,6 +371,9 @@ impl App {
                 arguments,
                 origin,
             } => {
+                if origin == CallOrigin::Llm {
+                    self.settle_output(AssistantStatus::Completed);
+                }
                 // Upsert: if ToolCallStart already created a Running entry
                 // for this id, update its args; otherwise create one.
                 let existing = self.messages.iter_mut().rev().find(|msg| {
@@ -424,6 +471,7 @@ impl App {
 
             // ── Terminal sentinel ────────────────────────────────────
             AgentEvent::Done => {
+                self.finishing = false;
                 self.streaming = false;
                 self.run_started_at = None;
             }
@@ -441,6 +489,40 @@ impl App {
 /// knows what to do next (Nielsen #9: help users recognize, diagnose,
 /// and recover from errors). Unknown errors pass through unchanged.
 fn improve_error_message(error: &str) -> String {
+    match error {
+        "response filtered by provider" | "invalid stream finish reason: ContentFilter" => {
+            return "The provider filtered the response. Try rephrasing your request.".into();
+        }
+        "provider error: insufficient system resources"
+        | "invalid stream finish reason: InsufficientSystemResource" => {
+            return "The provider has insufficient resources. Please retry later.".into();
+        }
+        "invalid finish reason: Length" | "invalid stream finish reason: Length" => {
+            return "The tool request was truncated. No tools in this batch were executed.".into();
+        }
+        _ if error.starts_with("invalid tool call at index ")
+            || matches!(
+                error,
+                "invalid finish reason: ToolCalls" | "invalid stream finish reason: ToolCalls"
+            ) =>
+        {
+            return format!(
+                "The model produced an invalid tool call. No tools in this batch were executed.\n{error}"
+            );
+        }
+        "response missing finish_reason" | "stream ended before receiving finish_reason" => {
+            return "The response ended unexpectedly. Any output above may be incomplete.".into();
+        }
+        "response has no choices" | "model returned empty output" => {
+            return "The model returned no answer.".into();
+        }
+        _ if error.starts_with("invalid stream finish reason:")
+            || error.starts_with("invalid finish reason:") =>
+        {
+            return format!("The model did not complete the response.\n{error}");
+        }
+        _ => {}
+    }
     let lower = error.to_lowercase();
     let hint = if lower.contains("api key")
         || lower.contains("apikey")
@@ -715,6 +797,35 @@ mod tests {
     }
 
     // ── apply_event ─────────────────────────────────────────────
+
+    #[test]
+    fn finish_hooks_hold_drafts_until_done() {
+        for result in [
+            AgentEvent::RunCompleted {
+                answer: "done".into(),
+            },
+            AgentEvent::RunFailed {
+                error: "failed".into(),
+            },
+        ] {
+            let mut app = make_app();
+            app.apply_event(AgentEvent::RunStarted {
+                session_id: "s".into(),
+                user_input: "hi".into(),
+            });
+            app.apply_event(result);
+            app.input = "hello".into();
+            app.input_cursor = 5;
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.streaming);
+            assert!(app.handle_key(enter).is_none());
+            assert_eq!(app.input, "hello");
+            app.apply_event(AgentEvent::Done);
+            assert!(
+                matches!(app.handle_key(enter), Some(RuntimeCommand::RunAgent(text)) if text=="hello")
+            );
+        }
+    }
 
     #[test]
     fn test_spinner_run_lifecycle() {
@@ -1357,6 +1468,126 @@ mod tests {
     fn test_improve_error_message_passthrough() {
         let out = improve_error_message("something completely unexpected");
         assert_eq!(out, "something completely unexpected");
+    }
+
+    #[test]
+    fn completion_error_hints_preserve_unknown_reasons() {
+        for (error, hint) in [
+            ("response filtered by provider", "rephrasing"),
+            ("invalid stream finish reason: ContentFilter", "rephrasing"),
+            (
+                "provider error: insufficient system resources",
+                "retry later",
+            ),
+            (
+                "invalid stream finish reason: InsufficientSystemResource",
+                "retry later",
+            ),
+            ("invalid stream finish reason: Length", "truncated"),
+            ("invalid finish reason: Length", "truncated"),
+            ("invalid finish reason: ToolCalls", "invalid tool call"),
+            ("invalid tool call at index 1: missing id", "No tools"),
+            ("response missing finish_reason", "incomplete"),
+            ("invalid finish reason: Other(\"future\")", "future"),
+        ] {
+            assert!(improve_error_message(error).contains(hint), "{error}");
+        }
+    }
+
+    #[test]
+    fn interrupted_output_is_scoped_to_current_step_and_retry() {
+        use AssistantStatus::*;
+        let mut app = make_app();
+        app.messages.clear();
+        app.apply_event(AgentEvent::Token("previous".into()));
+        app.apply_event(AgentEvent::RunCompleted {
+            answer: "previous".into(),
+        });
+        app.apply_event(AgentEvent::Done);
+        app.apply_event(AgentEvent::Token("before tool".into()));
+        app.apply_event(AgentEvent::ToolCall {
+            id: "1".into(),
+            name: "echo".into(),
+            arguments: "{}".into(),
+            origin: CallOrigin::Llm,
+        });
+        app.apply_event(AgentEvent::ToolSuccessful {
+            id: "1".into(),
+            name: "echo".into(),
+            output: "ok".into(),
+        });
+        app.apply_event(AgentEvent::Token("partial".into()));
+        app.apply_event(AgentEvent::ToolCallStart {
+            id: "2".into(),
+            name: "echo".into(),
+        });
+        app.apply_event(AgentEvent::RunFailed {
+            error: "stream ended before receiving finish_reason".into(),
+        });
+        app.apply_event(AgentEvent::Done);
+        assert!(!app.streaming && !app.finishing);
+        assert!(
+            matches!(app.messages.last(), Some(ChatMessage::Error { content, .. }) if content.contains("incomplete") && content.contains("Ctrl+R"))
+        );
+        assert!(matches!(
+            app.messages[4],
+            ChatMessage::ToolCall {
+                state: ToolCallState::Error(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &app.messages[2],
+            ChatMessage::ToolCall { state: ToolCallState::Complete(output), .. } if output == "ok"
+        ));
+        app.apply_event(AgentEvent::Token("retry".into()));
+        app.apply_event(AgentEvent::RunCompleted {
+            answer: "retry".into(),
+        });
+        app.apply_event(AgentEvent::Done);
+        let answers: Vec<_> = app
+            .messages
+            .iter()
+            .filter_map(|msg| match msg {
+                ChatMessage::Assistant {
+                    status, content, ..
+                } => Some((content.as_str(), *status)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                ("previous", Completed),
+                ("before tool", Completed),
+                ("partial", Interrupted),
+                ("retry", Completed)
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_failure_and_cancelled_stream() {
+        let mut app = make_app();
+        app.messages.clear();
+        app.apply_event(AgentEvent::Token(String::new()));
+        app.apply_event(AgentEvent::RunFailed {
+            error: "response has no choices".into(),
+        });
+        app.apply_event(AgentEvent::Done);
+        assert!(
+            matches!(app.messages.as_slice(), [ChatMessage::Error { content, .. }] if content.contains("no answer"))
+        );
+        app.apply_event(AgentEvent::Token("partial".into()));
+        app.apply_event(AgentEvent::Cancelled);
+        app.apply_event(AgentEvent::Done);
+        assert!(matches!(
+            app.messages[1],
+            ChatMessage::Assistant {
+                status: AssistantStatus::Interrupted,
+                ..
+            }
+        ));
     }
 
     #[test]

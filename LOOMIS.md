@@ -40,15 +40,15 @@ with `members = ["crates/*", "bins/*"]`, two layers:
   façade — `RuntimeCommand`s into a driver task, `AgentEvent`s out, and sync
   façade methods (`save_thread`, `load_skill`, `approve_plan`, …). The
   framework is the **`agent_oxide`** crate from crates.io — a single
-  umbrella crate (`agent_oxide = "0.7.0"` in `crates/loomis-core/Cargo.toml`)
+  umbrella crate (`agent_oxide = "0.9.0"` in `crates/loomis-core/Cargo.toml`)
   whose source lives in the sibling `agent_oxide/` repo.
 - **`bins/loomis`** — the TUI, a pure binary. Depends only on `loomis-core`;
   its agent_oxide dependency was deleted so the compiler enforces that the
   TUI never touches the framework directly.
 
 **Rust edition**: Uses Rust 2024 with native async fn in traits (RPITIT).
-Do NOT use `async-trait` crate. Prefer sync traits for dyn-dispatch; keep
-async work in dedicated components.
+Use native RPITIT for generic providers. For dynamically dispatched hooks,
+use `#[agent_oxide::async_trait]` when overriding async methods.
 
 ### Workspace structure
 
@@ -56,7 +56,7 @@ async work in dedicated components.
 loomis/                        # this repo — the application
 ├── Cargo.toml                 # [workspace] — members = ["crates/*", "bins/*"]
 ├── crates/loomis-core/        # Agent core — UI-agnostic, depends on agent_oxide
-│   ├── Cargo.toml             # agent_oxide = "0.7.0" (crates.io) + tokio/serde/schemars/…
+│   ├── Cargo.toml             # agent_oxide = "0.9.0" (crates.io) + tokio/serde/schemars/…
 │   ├── prompts/               # system.md, plan_mode.md, init.md (include_str!-ed)
 │   ├── skills/                # skill-generator.md (seeded on first run)
 │   ├── subagents/             # investigator.md (seeded on first run)
@@ -88,7 +88,7 @@ agent_oxide/                   # sibling repo — the framework (open source)
 ### Dependency graph
 
 ```text
-bins/loomis ──────→ loomis-core ──────→ agent_oxide = "0.7.0" (crates.io)
+bins/loomis ──────→ loomis-core ──────→ agent_oxide = "0.9.0" (crates.io)
                                        (single umbrella crate)
                                            ↑
 agent_oxide/                        (framework internals — see AGENT_OXIDE.md
@@ -116,7 +116,7 @@ Generates `Tool` trait impl — the struct must define an inherent
 `execute_stream(&self, args: ArgsType) -> Result<ProgressStream, ToolError>`.
 JSON Schema is lazily generated from `ArgsType` via `schemars`.
 
-### `AgentHook` trait — 9 lifecycle callbacks
+### `AgentHook` trait — 10 lifecycle callbacks
 All have default no-ops. Naming convention:
 
 | Prefix | Meaning |
@@ -135,10 +135,10 @@ Callbacks (all receive `session_id: &str`):
 - `before_tool_call(&str, tool_call: &ToolCall) -> Result<(), AgentError>`
 - `after_tool_call(&str, tool_call: &ToolCall, observation: &str)`
 - `on_tool_failed(&str, tool_call: &ToolCall, error: &str)`
+- `on_tool_rejected(&str, tool_call: &ToolCall, error: &str)`
 
-Hooks run in registration order. For async work inside sync hooks (e.g. LLM
-summarisation), use `engine::block_on` — a bare `Handle::block_on` panics on
-tokio worker threads. The agent loop runs in a dedicated tokio task (the
+The engine awaits `on_run_start`, `on_llm_start` and `on_run_finish` in registration order.
+The other seven callbacks are synchronous. Release lock guards before awaiting I/O. The agent loop runs in a dedicated tokio task (the
 `loomis_core` driver), separate from the TUI thread.
 
 ### `AgentEvent` stream
@@ -177,8 +177,8 @@ user `!command` invocations.
    in-place, keeping the most recent N intact (default 15).
 2. **MacroCompact** — `on_llm_start()` checks `prompt_tokens` from the last
    `Usage` against a token threshold (default 1,000,000 tokens); when over,
-   drains old non-System messages (keeping last N), calls a compact model
-   for summarisation via `block_on`, inserts summary as System message.
+   snapshots old non-System messages (keeping last N), calls a compact model
+   for summarisation using `.await`, inserts summary as System message.
 
 ### Sandbox (defense in depth)
 

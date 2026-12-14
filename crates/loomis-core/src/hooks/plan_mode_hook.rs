@@ -153,6 +153,7 @@ impl PlanModeHook {
     }
 }
 
+#[agent_oxide::async_trait]
 impl AgentHook for PlanModeHook {
     /// Block write/edit/shell tools when plan mode is active.
     ///
@@ -269,7 +270,7 @@ impl AgentHook for PlanModeHook {
     ///   static system prompt + skills).
     /// - When plan mode is **inactive**: remove any existing `[PLAN_MODE]`
     ///   System message(s).
-    fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
+    async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
         let is_active = self.plan_mode.active.load(Ordering::SeqCst);
 
         let mut mem = match memory.write() {
@@ -527,8 +528,8 @@ mod tests {
 
     // ── System message injection tests ─────────────────────────────────────
 
-    #[test]
-    fn test_injects_plan_mode_system_message_when_active() {
+    #[tokio::test]
+    async fn test_injects_plan_mode_system_message_when_active() {
         let plan_file = Path::new("/ws/.loomis/plan.md");
         let hook = make_hook(true, plan_file, Path::new("/ws"));
         let memory = make_memory();
@@ -539,7 +540,7 @@ mod tests {
             mem.push(Message::new(Role::System, "Normal system prompt"));
         }
 
-        hook.on_llm_start("test", &memory);
+        hook.on_llm_start("test", &memory).await;
 
         let mem = memory.read().unwrap();
         let plan_msg = mem
@@ -558,8 +559,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_removes_plan_mode_system_message_when_inactive() {
+    #[tokio::test]
+    async fn test_removes_plan_mode_system_message_when_inactive() {
         let hook = make_hook(false, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         let memory = make_memory();
 
@@ -573,7 +574,7 @@ mod tests {
             mem.push(Message::new(Role::System, "Normal system prompt"));
         }
 
-        hook.on_llm_start("test", &memory);
+        hook.on_llm_start("test", &memory).await;
 
         let mem = memory.read().unwrap();
         let plan_count = mem
@@ -590,8 +591,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_replaces_existing_plan_mode_message() {
+    #[tokio::test]
+    async fn test_replaces_existing_plan_mode_message() {
         let plan_file = Path::new("/ws/.loomis/plan.md");
         let hook = make_hook(true, plan_file, Path::new("/ws"));
         let memory = make_memory();
@@ -605,7 +606,7 @@ mod tests {
             ));
         }
 
-        hook.on_llm_start("test", &memory);
+        hook.on_llm_start("test", &memory).await;
 
         let mem = memory.read().unwrap();
         let plan_count = mem

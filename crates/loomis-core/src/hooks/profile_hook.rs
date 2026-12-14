@@ -26,9 +26,7 @@
 //! Every [`SYNTHESIS_INTERVAL`] sessions, the hook collects the most
 //! recent user/assistant messages from conversation memory, sends them
 //! to the flash model with a structured prompt, and merges the parsed
-//! results into the profile.  The LLM call uses
-//! [`agent_oxide::engine::block_on`] — this blocks the agent loop
-//! (a dedicated tokio task) but not the frontend (the main thread).
+//! results into the profile. The engine awaits synthesis before Done.
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -36,7 +34,7 @@ use std::sync::{Arc, RwLock};
 use agent_oxide::deepseek::DeepSeekClient;
 use agent_oxide::engine::{AgentHook, RunOutcome};
 use agent_oxide::memory::SharedMemory;
-use agent_oxide::provider::{CompletionRequest, LLMClient, Message, Role, ToolCall};
+use agent_oxide::provider::{CompletionRequest, FinishReason, LLMClient, Message, Role, ToolCall};
 
 use crate::hooks::insert_before_history;
 use crate::profile::{
@@ -65,21 +63,21 @@ const SYNTHESIS_MSG_MAX_BYTES: usize = 1000;
 /// Agent hook that collects user behaviour signals, periodically
 /// synthesises them via LLM, and injects a `[PROFILE]` System message
 /// so the agent personalises its responses.
-pub struct ProfileHook {
+pub struct ProfileHook<C = DeepSeekClient> {
     /// Shared profile store — loaded at construction, saved after each run.
     store: Arc<RwLock<ProfileStore>>,
     /// The cheap model used for synthesis (e.g. `"deepseek-chat"`).
     flash_model: String,
     /// Stateless HTTP client for the synthesis LLM call.
-    client: DeepSeekClient,
+    client: C,
 }
 
-impl ProfileHook {
+impl<C: LLMClient> ProfileHook<C> {
     /// Create a new profile hook.
     ///
     /// Loads (or creates) the profile from
     /// `<workspace_root>/.loomis/profile.json`.
-    pub fn new(workspace_root: PathBuf, flash_model: String, client: DeepSeekClient) -> Self {
+    pub fn new(workspace_root: PathBuf, flash_model: String, client: C) -> Self {
         let store = Arc::new(RwLock::new(ProfileStore::load(&workspace_root)));
         Self {
             store,
@@ -89,7 +87,8 @@ impl ProfileHook {
     }
 }
 
-impl AgentHook for ProfileHook {
+#[agent_oxide::async_trait]
+impl<C: LLMClient> AgentHook for ProfileHook<C> {
     // ── Run lifecycle ────────────────────────────────────────────
 
     /// Detect the user's language from their first few messages.
@@ -99,7 +98,7 @@ impl AgentHook for ProfileHook {
     /// Once set to `"zh-CN"`, the preference is sticky — subsequent
     /// English-only messages won't flip it back.  The LLM synthesis
     /// may refine this later.
-    fn on_run_start(&self, _session_id: &str, user_input: &str, _memory: &SharedMemory) {
+    async fn on_run_start(&self, _session_id: &str, user_input: &str, _memory: &SharedMemory) {
         let mut store = self.store.write().expect("profile store lock poisoned");
 
         // Sticky: once we've detected Chinese, don't regress.
@@ -112,7 +111,7 @@ impl AgentHook for ProfileHook {
     ///
     /// Synthesis fires when `total_sessions - last_synthesis_session`
     /// reaches [`SYNTHESIS_INTERVAL`].
-    fn on_run_finish(&self, _session_id: &str, _outcome: &RunOutcome, memory: &SharedMemory) {
+    async fn on_run_finish(&self, _session_id: &str, _outcome: &RunOutcome, memory: &SharedMemory) {
         let needs_synthesis = {
             let mut store = self.store.write().expect("profile store lock poisoned");
 
@@ -125,7 +124,7 @@ impl AgentHook for ProfileHook {
         };
 
         if needs_synthesis {
-            self.run_synthesis(memory);
+            self.run_synthesis(memory).await;
         }
     }
 
@@ -188,7 +187,7 @@ impl AgentHook for ProfileHook {
     ///
     /// Never inserts at index 0: a front-of-request insert would make the
     /// whole prompt-cache prefix dependent on this message's bytes.
-    fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
+    async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
         let profile_msg = {
             let store = self.store.read().expect("profile store lock poisoned");
             build_profile_system_message(&store.profile)
@@ -207,15 +206,13 @@ impl AgentHook for ProfileHook {
 
 // ── Synthesis (private helpers) ──────────────────────────────────────────────
 
-impl ProfileHook {
+impl<C: LLMClient> ProfileHook<C> {
     /// Run the LLM-driven profile synthesis.
     ///
     /// Collects recent conversation context, sends a structured
     /// prompt to the flash model, and merges the returned signals
-    /// into the profile.  Uses [`agent_oxide::engine::block_on`] — a bare
-    /// `Handle::block_on` would panic because the agent loop (and
-    /// therefore this hook) runs on a tokio worker thread.
-    fn run_synthesis(&self, memory: &SharedMemory) {
+    /// into the profile. Drop both read guards before awaiting the model.
+    async fn run_synthesis(&self, memory: &SharedMemory) {
         tracing::info!(
             model = %self.flash_model,
             "Profile synthesis started",
@@ -252,20 +249,28 @@ impl ProfileHook {
         let request =
             CompletionRequest::new(&self.flash_model, vec![Message::new(Role::User, prompt)]);
 
-        // Block the agent loop, not the UI — same pattern as MacroCompactHook.
-        // A bare `Handle::block_on` would panic here: hooks run on a tokio
-        // worker thread, and blocking a worker is only legal after
-        // `block_in_place` (handled inside `agent_oxide::engine::block_on`).
-        let result = agent_oxide::engine::block_on(self.client.generate(request));
+        let result = self.client.generate(request).await;
 
         match result {
             Ok(resp) => {
-                let text = resp
-                    .choices
-                    .into_iter()
-                    .next()
-                    .and_then(|c| c.message.content)
-                    .unwrap_or_default();
+                let Some(choice) = resp.choices.into_iter().next() else {
+                    tracing::warn!("Profile synthesis returned no choices");
+                    return;
+                };
+                let text = choice.message.content.unwrap_or_default();
+                if choice.finish_reason != Some(FinishReason::Stop)
+                    || text.trim().is_empty()
+                    || choice
+                        .message
+                        .tool_calls
+                        .is_some_and(|calls| !calls.is_empty())
+                {
+                    tracing::warn!(
+                        finish_reason = ?choice.finish_reason,
+                        "Discarding incomplete or invalid profile synthesis"
+                    );
+                    return;
+                }
 
                 if let Some(update) = parse_synthesis_response(&text) {
                     // Snapshot the extracted entry counts before the merge
@@ -489,13 +494,13 @@ mod tests {
 
     // ── [PROFILE] injection ──────────────────────────────────────
 
-    #[test]
-    fn test_injects_profile_message() {
+    #[tokio::test]
+    async fn test_injects_profile_message() {
         let tmp = tempfile::tempdir().unwrap();
         let hook = make_hook(&tmp);
         let memory = make_memory();
 
-        hook.on_llm_start("test", &memory);
+        hook.on_llm_start("test", &memory).await;
 
         let mem = memory.read().unwrap();
         let profile_msg = mem
@@ -515,8 +520,8 @@ mod tests {
         assert!(content.contains("Language:"), "should contain language");
     }
 
-    #[test]
-    fn test_removes_old_profile_message_on_refresh() {
+    #[tokio::test]
+    async fn test_removes_old_profile_message_on_refresh() {
         let tmp = tempfile::tempdir().unwrap();
         let hook = make_hook(&tmp);
         let memory = make_memory();
@@ -531,7 +536,7 @@ mod tests {
         }
 
         // Run the hook — should replace, not duplicate.
-        hook.on_llm_start("test", &memory);
+        hook.on_llm_start("test", &memory).await;
 
         let mem = memory.read().unwrap();
         let count = mem
@@ -545,8 +550,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_preserves_non_profile_system_messages() {
+    #[tokio::test]
+    async fn test_preserves_non_profile_system_messages() {
         let tmp = tempfile::tempdir().unwrap();
         let hook = make_hook(&tmp);
         let memory = make_memory();
@@ -558,7 +563,7 @@ mod tests {
                 .insert(0, Message::new(Role::System, "Regular system prompt"));
         }
 
-        hook.on_llm_start("test", &memory);
+        hook.on_llm_start("test", &memory).await;
 
         let mem = memory.read().unwrap();
         assert!(
@@ -641,28 +646,28 @@ mod tests {
 
     // ── Language detection ───────────────────────────────────────
 
-    #[test]
-    fn test_language_detection_chinese() {
+    #[tokio::test]
+    async fn test_language_detection_chinese() {
         let tmp = tempfile::tempdir().unwrap();
         let hook = make_hook(&tmp);
         let memory = make_memory();
 
-        hook.on_run_start("test", "帮我写一个函数", &memory);
+        hook.on_run_start("test", "帮我写一个函数", &memory).await;
 
         let store = hook.store.read().unwrap();
         assert_eq!(store.profile.language_preference, "zh-CN");
     }
 
-    #[test]
-    fn test_language_sticks_after_detection() {
+    #[tokio::test]
+    async fn test_language_sticks_after_detection() {
         let tmp = tempfile::tempdir().unwrap();
         let hook = make_hook(&tmp);
         let memory = make_memory();
 
         // First message: Chinese.
-        hook.on_run_start("s1", "你好", &memory);
+        hook.on_run_start("s1", "你好", &memory).await;
         // Second message: English.
-        hook.on_run_start("s2", "hello world", &memory);
+        hook.on_run_start("s2", "hello world", &memory).await;
 
         let store = hook.store.read().unwrap();
         assert_eq!(
@@ -671,22 +676,102 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_language_stays_en_for_ascii() {
+    #[tokio::test]
+    async fn test_language_stays_en_for_ascii() {
         let tmp = tempfile::tempdir().unwrap();
         let hook = make_hook(&tmp);
         let memory = make_memory();
 
-        hook.on_run_start("test", "write a function", &memory);
+        hook.on_run_start("test", "write a function", &memory).await;
 
         let store = hook.store.read().unwrap();
         assert_eq!(store.profile.language_preference, "en-US");
     }
 
+    struct SynthesisClient(std::sync::atomic::AtomicUsize);
+
+    impl LLMClient for SynthesisClient {
+        async fn generate(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<agent_oxide::provider::CompletionResponse, agent_oxide::provider::ProviderError>
+        {
+            tokio::task::yield_now().await;
+            let attempt = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt == 0 {
+                return Err(agent_oxide::provider::ProviderError::Parse("retry".into()));
+            }
+            Ok(serde_json::from_value(serde_json::json!({
+                "id": "mock", "object":"chat.completion", "created":0, "model":"mock",
+                "choices":[{"index":0, "finish_reason":if attempt == 1 { "length" } else { "stop" }, "message":{
+                    "role":"assistant", "content":r#"{"preferences":["brief"]}"#
+                }}]
+            }))
+            .unwrap())
+        }
+
+        async fn stream(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<
+            futures_util::stream::BoxStream<
+                'static,
+                Result<agent_oxide::provider::StreamChunk, agent_oxide::provider::ProviderError>,
+            >,
+            agent_oxide::provider::ProviderError,
+        > {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn synthesis_retries_after_failure_and_drops_cancelled_work() {
+        use std::sync::atomic::Ordering;
+        let tmp = tempfile::tempdir().unwrap();
+        let hook = ProfileHook::new(
+            tmp.path().to_owned(),
+            "mock".into(),
+            SynthesisClient(Default::default()),
+        );
+        let memory = make_memory();
+        memory
+            .write()
+            .unwrap()
+            .push(Message::new(Role::User, "hello"));
+        let outcome = RunOutcome::Success {
+            answer: "done".into(),
+        };
+        for _ in 0..4 {
+            hook.on_run_finish("s", &outcome, &memory).await;
+        }
+        assert_eq!(hook.client.0.load(Ordering::SeqCst), 0);
+        hook.on_run_finish("s", &outcome, &memory).await;
+        assert_eq!(hook.client.0.load(Ordering::SeqCst), 1);
+        assert_eq!(hook.store.read().unwrap().profile.last_synthesis_session, 0);
+        {
+            let mut pending = std::pin::pin!(hook.on_run_finish("s", &outcome, &memory));
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            assert!(memory.try_write().is_ok());
+            assert!(hook.store.try_write().is_ok());
+        }
+        assert_eq!(hook.store.read().unwrap().profile.last_synthesis_session, 0);
+        hook.on_run_finish("s", &outcome, &memory).await;
+        // A truncated response can still contain a complete JSON object.
+        {
+            let store = hook.store.read().unwrap();
+            assert_eq!(store.profile.last_synthesis_session, 0);
+            assert!(store.profile.preferences.is_empty());
+        }
+        hook.on_run_finish("s", &outcome, &memory).await;
+        let store = hook.store.read().unwrap();
+        assert_eq!(store.profile.last_synthesis_session, 8);
+        assert_eq!(store.profile.preferences, ["brief"]);
+    }
+
     // ── Session counter ──────────────────────────────────────────
 
-    #[test]
-    fn test_total_sessions_incremented() {
+    #[tokio::test]
+    async fn test_total_sessions_incremented() {
         let tmp = tempfile::tempdir().unwrap();
         let hook = make_hook(&tmp);
         let memory = make_memory();
@@ -695,7 +780,8 @@ mod tests {
         // test stays in the rule-engine code path (no LLM call).
         // The increment logic is independent of synthesis triggering.
         for _ in 0..4 {
-            hook.on_run_finish("test", &RunOutcome::Cancelled, &memory);
+            hook.on_run_finish("test", &RunOutcome::Cancelled, &memory)
+                .await;
         }
 
         let store = hook.store.read().unwrap();

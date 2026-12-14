@@ -13,7 +13,8 @@ use super::keyboard::{
     is_copy_shortcut, is_paste_shortcut, paste_shortcut_label,
 };
 use super::messages::{
-    ChatMessage, SLASH_COMMANDS, SlashCompletionState, is_valid_thread_name, truncate_for_display,
+    AssistantStatus, ChatMessage, SLASH_COMMANDS, SlashCompletionState, is_valid_thread_name,
+    truncate_for_display,
 };
 use super::paste::normalize_newlines;
 
@@ -152,6 +153,10 @@ impl App {
 
             // ── Submit / Newline ───────────────────────────────
             KeyCode::Enter => {
+                // Preserve the draft: there is no next step to receive a hint.
+                if self.finishing {
+                    return None;
+                }
                 // Shift+Enter inserts a newline
                 if key.modifiers.contains(KeyModifiers::SHIFT) {
                     self.input.insert(self.input_cursor, '\n');
@@ -849,6 +854,7 @@ impl App {
                 // current-thread marker for the gap between /new and the
                 // first message of the new conversation.
 
+                self.pending_output = None;
                 self.messages.clear();
                 self.messages.push(ChatMessage::System {
                     content: "New conversation started (system prompt preserved).".into(),
@@ -1148,6 +1154,7 @@ impl App {
         drop(mem);
 
         let ts = ChatMessage::now_timestamp();
+        self.pending_output = None;
         self.messages.clear();
 
         for msg in &msgs {
@@ -1179,6 +1186,7 @@ impl App {
                         msg.content.clone()
                     };
                     self.messages.push(ChatMessage::Assistant {
+                        status: AssistantStatus::Completed,
                         content,
                         timestamp: ts.clone(),
                     });
