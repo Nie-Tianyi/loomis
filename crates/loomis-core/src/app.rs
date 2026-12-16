@@ -564,6 +564,43 @@ mod tests {
     use super::*;
     use agent_oxide::skills::SkillRegistry;
 
+    /// Exercise the local engine integration without activating snapshot hooks,
+    /// a network client request, or production session switching.
+    #[tokio::test]
+    async fn in_ram_session_restores_input_after_step_limit() {
+        use agent_oxide::{events::EventKind, in_ram::InRamStore, persistence::Session};
+        // A zero-step run terminates after recording its user turn.
+        let store = Arc::new(InRamStore::new());
+        let session = Session::create(store.clone()).await.unwrap();
+        let id = session.id();
+        let context = EngineContext::from_session(
+            DeepSeekClient::new("unused"),
+            session,
+            Arc::new(ToolRegistry::new()),
+            "offline",
+        )
+        .max_steps(0)
+        .build()
+        .map_err(BuildError::Engine)
+        .unwrap();
+        let agent = Agent::new(context);
+        assert!(matches!(
+            agent.run("local input").await,
+            Err(agent_oxide::AgentError::MaxStepsReached(0))
+        ));
+        agent.close().await.unwrap();
+        let trajectory = agent_oxide::persistence::load_trajectory(store.as_ref(), id.clone())
+            .await
+            .unwrap();
+        assert!(matches!(
+            trajectory.events().last().unwrap().1.kind,
+            EventKind::RunFinished { succeeded: false }
+        ));
+        let restored = Session::open(store, id).await.unwrap();
+        assert_eq!(restored.memory().messages()[0].content, "local input");
+        restored.close().await.unwrap();
+    }
+
     #[test]
     fn test_seeds_when_no_skills_exist() {
         let tmp = tempfile::tempdir().unwrap();
