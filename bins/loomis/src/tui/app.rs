@@ -810,6 +810,7 @@ mod tests {
         ] {
             let mut app = make_app();
             app.apply_event(AgentEvent::RunStarted {
+                run_id: loomis_core::RunId::fresh(),
                 session_id: "s".into(),
                 user_input: "hi".into(),
             });
@@ -833,6 +834,7 @@ mod tests {
         assert!(app.run_started_at.is_none());
 
         app.apply_event(AgentEvent::RunStarted {
+            run_id: loomis_core::RunId::fresh(),
             session_id: "s1".into(),
             user_input: "hi".into(),
         });
@@ -846,6 +848,7 @@ mod tests {
 
         // Failed run also clears the timer.
         app.apply_event(AgentEvent::RunStarted {
+            run_id: loomis_core::RunId::fresh(),
             session_id: "s2".into(),
             user_input: "hi".into(),
         });
@@ -857,6 +860,7 @@ mod tests {
 
         // Done sentinel clears it too.
         app.apply_event(AgentEvent::RunStarted {
+            run_id: loomis_core::RunId::fresh(),
             session_id: "s3".into(),
             user_input: "hi".into(),
         });

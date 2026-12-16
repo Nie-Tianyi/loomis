@@ -78,8 +78,9 @@ loomis/                        # this repo — the application
 agent_oxide/                   # sibling repo — the framework (open source)
 ├── Cargo.toml                 # [package] agent_oxide + [workspace] agent_oxide-macros
 ├── src/                       # Single crate — core/ + extensions/ modules
-│   ├── core/                  # provider, deepseek, memory, tools, engine, util
-│   └── extensions/            # agent_kit, compact, observability, persistence,
+│   ├── core/                  # provider, deepseek, memory, tools, engine, util,
+│   │                          # events, observability, persistence
+│   └── extensions/            # agent_kit, compact,
 │                              # sandbox, skills, subagent
 ├── agent_oxide-macros/        # Proc macros — #[derive(Agent)], #[agent_impl], #[tool]
 └── docs/                      # Framework guides (beginner, senior, sandbox-architecture, agent-kit)

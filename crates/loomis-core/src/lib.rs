@@ -24,6 +24,7 @@ mod user_shell;
 // framework crate directly. All are UI-agnostic framework types.
 
 pub use agent_oxide::engine::{AgentEvent, CallOrigin, InterventionResponse, panic_message};
+pub use agent_oxide::events::RunId;
 pub use agent_oxide::memory::{Memory, PendingHints, SharedMemory};
 pub use agent_oxide::observability::TraceStore;
 pub use agent_oxide::persistence::{PersistenceConfig, ThreadInfo, sanitize_filename};

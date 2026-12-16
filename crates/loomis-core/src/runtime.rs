@@ -158,6 +158,8 @@ pub enum ApproveOutcome {
 /// Failure while assembling the runtime.
 #[derive(Debug)]
 pub enum BuildError {
+    /// The framework rejected the assembled context.
+    Engine(agent_oxide::AgentError),
     /// Workspace filesystem creation failed (root missing or unusable).
     Workspace(agent_oxide::sandbox::FsError),
 }
@@ -165,12 +167,20 @@ pub enum BuildError {
 impl std::fmt::Display for BuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            BuildError::Engine(error) => write!(f, "Cannot build engine: {error}"),
             BuildError::Workspace(e) => write!(f, "Cannot create workspace: {e}"),
         }
     }
 }
 
-impl std::error::Error for BuildError {}
+impl std::error::Error for BuildError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Engine(error) => Some(error),
+            Self::Workspace(error) => Some(error),
+        }
+    }
+}
 
 impl Runtime {
     /// Assemble the agent (tools, hooks, sandbox, channels). Synchronous —

@@ -511,7 +511,8 @@ pub(crate) fn assemble(
         .max_retries(3)
         .streaming(true)
         .pending_hints(pending_hints.clone())
-        .build();
+        .build()
+        .map_err(BuildError::Engine)?;
 
     let agent = Agent::new(ctx);
 
