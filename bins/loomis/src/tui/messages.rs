@@ -257,8 +257,8 @@ pub struct SlashCompletionState {
 /// user selects a thread or presses `Esc`.
 #[derive(Debug, Clone)]
 pub struct ThreadPicker {
-    /// Available threads, sorted newest-first.
-    pub threads: Vec<ThreadInfo>,
+    /// Rows carry a stable key distinct from the optional JSONL title.
+    pub threads: Vec<ThreadRow>,
     /// Currently highlighted index.
     pub selected: usize,
 }
@@ -312,5 +312,23 @@ mod tests {
             diff <= 1 || diff >= 86399,
             "now_timestamp() = {ts} but local time = {expected}s of day"
         );
+    }
+}
+
+/// A legacy snapshot or a JSONL title and UUID.
+#[derive(Clone, Debug)]
+pub enum ThreadRow {
+    /// Existing snapshot with count and date information.
+    Snapshot(ThreadInfo),
+    /// Stable session key and optional title.
+    Session(String, Option<String>),
+}
+impl ThreadRow {
+    /// Selection never uses the display title as a session identifier.
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Snapshot(thread) => &thread.name,
+            Self::Session(id, _) => id,
+        }
     }
 }

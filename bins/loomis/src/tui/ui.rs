@@ -1299,14 +1299,18 @@ fn draw_thread_picker(frame: &mut Frame, area: Rect, picker: &ThreadPicker) {
         let is_selected = i == selected;
 
         let marker = if is_selected { " ▶ " } else { "   " };
-        let info = format!(
-            "{name:20}  {count:4} msgs  {chars:6} chars  {time}",
-            name = t.name,
-            count = t.message_count,
-            chars = format_human(t.total_chars, "k", "M"),
-            time = t.saved_at,
-        );
-
+        let info = match t {
+            super::messages::ThreadRow::Session(id, title) => {
+                format!("{}  {id}", title.as_deref().unwrap_or("Untitled"))
+            }
+            super::messages::ThreadRow::Snapshot(t) => format!(
+                "{name:20}  {count:4} msgs  {chars:6} chars  {time}",
+                name = t.name,
+                count = t.message_count,
+                chars = format_human(t.total_chars, "k", "M"),
+                time = t.saved_at,
+            ),
+        };
         let style = if is_selected {
             Style::default()
                 .fg(theme::ACCENT)
@@ -2128,7 +2132,14 @@ mod tests {
 
         fn make_app() -> App {
             let dir = tempfile::tempdir().expect("test tempdir");
-            let runtime = Runtime::build(loomis_core::CoreConfig::new("test-key", dir.path()))
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(Runtime::build(loomis_core::CoreConfig::new(
+                    "test-key",
+                    dir.path(),
+                )))
                 .expect("runtime builds in tests");
             let ui = runtime.ui();
             let app = App::new("test-model", dir.path().to_path_buf(), ui, runtime);

@@ -166,6 +166,16 @@ Plan Mode 让你在动手改代码之前，先让 Loomis 做**只读研究**并�
 
 ---
 
+## JSONL 会话联调
+
+默认仍使用快照。联调时在 Loomis 根目录运行 `cargo tree -i agent_oxide`，确认依赖指向相邻的开发仓库。PowerShell 可用 `$env:LOOMIS_JSONL="1"` 启用，再按快速开始启动。每次启动创建一个新会话。
+
+- `/save` 等待写入确认，`/save 标题` 更新显示名称。文件名始终使用 UUID。
+- `/new` 新建会话，`/resume` 打开列表，`/resume <UUID>` 恢复指定会话。
+- 文件位于 `.loomis/threads/<UUID>.jsonl`。该模式不读写 `.loomis/current`，不生成 JSON 和 Markdown 快照。退出时等待已派发工具及写入完成。
+
+该模式只用于联调。提示词与工具结果以明文保存。暂时关闭压缩、动态上下文注入、技能、计划、子代理及用户直接执行的 `!` 命令。清除环境变量即可恢复默认模式。
+
 ## 配置
 
 Loomis 的所有行为都可通过 `.loomis/config.toml` 配置。首次运行会自动创建，使用安全的默认值。

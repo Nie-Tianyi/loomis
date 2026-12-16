@@ -67,7 +67,7 @@ pub fn run(runtime: Runtime, workspace_root: PathBuf, model: &str) -> io::Result
     let result = run_event_loop(&mut terminal, &mut app, agent_rx, &runtime);
 
     // ── Cleanup ──────────────────────────────────────────────────────
-    runtime.shutdown();
+    // The async main awaits driver shutdown after restoring the terminal.
     terminal.show_cursor()?;
     crossterm::terminal::disable_raw_mode()?;
     crossterm::execute!(
@@ -164,6 +164,9 @@ fn run_event_loop(
             app.apply_event(event);
         }
 
+        while let Some(notice) = runtime.session_notice() {
+            app.apply_session_notice(notice);
+        }
         // ── Quit signal ──────────────────────────────────────────────
         if app.should_quit {
             return Ok(());

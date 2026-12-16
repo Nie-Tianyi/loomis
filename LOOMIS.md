@@ -3,6 +3,19 @@
 This file provides guidance to the Loomis agent when working with code
 in this repository.
 
+## Opt-in JSONL integration
+
+Await `Runtime::build` and call `shutdown_and_wait` after terminal cleanup.
+The default still uses the snapshot driver described below. With
+`LOOMIS_JSONL=1` or `CoreConfig::jsonl(true)`, `runtime/sessions.rs` owns
+the session and writer. The TUI sends commands and polls `SessionNotice`.
+Use UUIDs from the picker for resume. Save confirms a barrier or a rename.
+Drain runs and approvals before switching. Keep direct context edits,
+compression, profile injection, skills, plan mode, subagents, direct user
+shell and the snapshot hook disabled on this experimental path.
+Use the local Cargo patch for the sibling agent_oxide checkout and verify
+it with `cargo tree -i agent_oxide` before testing.
+
 ## Build & Test
 
 ```bash

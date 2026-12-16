@@ -790,7 +790,14 @@ mod tests {
     }
 
     fn make_app() -> App {
-        let runtime = Runtime::build(loomis_core::CoreConfig::new("test-key", test_workspace()))
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Runtime::build(loomis_core::CoreConfig::new(
+                "test-key",
+                test_workspace(),
+            )))
             .expect("runtime builds in tests");
         let ui = runtime.ui();
         App::new("test-model", test_workspace().clone(), ui, runtime)

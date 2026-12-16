@@ -40,6 +40,10 @@ use crate::tools::{TodoItem, archive_plan};
 use crate::user_shell::execute_shell_command;
 use crate::{InterventionResponse, ThreadInfo};
 
+mod sessions;
+pub use sessions::SessionNotice;
+pub(crate) use sessions::Sessions;
+
 // ── Commands ───────────────────────────────────────────────────────────────
 
 /// Commands sent from the UI thread to the agent driver task.
@@ -58,6 +62,12 @@ pub enum RuntimeCommand {
         request_id: String,
         response: InterventionResponse,
     },
+    /// Confirm pending JSONL writes and optionally change the display title.
+    SaveSession(Option<String>),
+    /// Request a list of sessions without blocking the frontend.
+    ListSessions,
+    /// Switch to a saved session by canonical UUID.
+    OpenSession(String),
     /// Signal the driver task to exit.
     Shutdown,
 }
@@ -74,7 +84,12 @@ pub struct Runtime {
 
 /// Internal state shared between the runtime handle and the driver task.
 struct RuntimeInner {
-    agent: Arc<Agent<DeepSeekClient>>,
+    /// Transferred to the driver once on spawn.
+    agent: Mutex<Option<Agent<DeepSeekClient>>>,
+    /// Active only when the integration path was explicitly selected.
+    sessions: Option<Sessions>,
+    /// Awaited after terminal cleanup to surface final synchronization errors.
+    driver: Mutex<Option<tokio::task::JoinHandle<Result<(), String>>>>,
     memory: SharedMemory,
     tool_names: Vec<String>,
     /// Names of the registered subagent tools (definition names).
@@ -183,9 +198,12 @@ impl std::error::Error for BuildError {
 }
 
 impl Runtime {
-    /// Assemble the agent (tools, hooks, sandbox, channels). Synchronous —
-    /// only [`Runtime::spawn`] requires a live tokio runtime.
-    pub fn build(config: CoreConfig) -> Result<Self, BuildError> {
+    /// Assemble the agent (tools, hooks, sandbox, channels).
+    /// JSONL setup awaits exclusive creation and synchronization.
+    pub async fn build(config: CoreConfig) -> Result<Self, BuildError> {
+        let sessions = config
+            .jsonl
+            .then(|| Sessions::new(config.workspace_root.join(&config.persistence.threads_dir)));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<RuntimeCommand>();
         let kit: AgentKit = app::assemble(
             &config.api_key,
@@ -194,7 +212,9 @@ impl Runtime {
             &config.flash_model,
             &config.resolve_sandbox(),
             &config.persistence,
-        )?;
+            sessions.as_ref(),
+        )
+        .await?;
         let AgentKit {
             agent,
             memory,
@@ -220,15 +240,18 @@ impl Runtime {
         // on_run_start treats the first query as a new conversation and
         // generates a title for it. (A leftover name from a previous session
         // must not hijack the new conversation.)
-        let _ = agent_oxide::persistence::write_current_thread_name(
-            &persistence_config.default_thread_name,
-            &config.workspace_root,
-            &persistence_config,
-        );
-
+        if sessions.is_none() {
+            let _ = agent_oxide::persistence::write_current_thread_name(
+                &persistence_config.default_thread_name,
+                &config.workspace_root,
+                &persistence_config,
+            );
+        }
         Ok(Self {
             inner: Arc::new(RuntimeInner {
-                agent: Arc::new(agent),
+                agent: Mutex::new(Some(agent)),
+                sessions,
+                driver: Mutex::new(None),
                 memory,
                 tool_names,
                 subagent_names,
@@ -266,8 +289,47 @@ impl Runtime {
             "Runtime::spawn called more than once — the event stream has a single consumer",
         );
         let inner = Arc::clone(&self.inner);
-        tokio::spawn(async move { driver(inner, cmd_rx).await });
+        let agent = inner
+            .agent
+            .lock()
+            .expect("agent lock poisoned")
+            .take()
+            .expect("agent already taken");
+        let task = tokio::spawn(async move {
+            if let Some(sessions) = &inner.sessions {
+                sessions::drive(&inner, sessions, agent, cmd_rx).await
+            } else {
+                driver(inner, cmd_rx, Arc::new(agent)).await;
+                Ok(())
+            }
+        });
+        *self.inner.driver.lock().expect("driver lock poisoned") = Some(task);
         agent_rx
+    }
+
+    /// True when slash commands use the asynchronous session driver.
+    pub fn uses_jsonl(&self) -> bool {
+        self.inner.sessions.is_some()
+    }
+
+    /// Poll for the next session response without blocking the UI thread.
+    pub fn session_notice(&self) -> Option<SessionNotice> {
+        self.inner.sessions.as_ref()?.receive()
+    }
+
+    /// Stop the driver, drain the writer and return any close or task error.
+    pub async fn shutdown_and_wait(&self) -> Result<(), String> {
+        let task = self
+            .inner
+            .driver
+            .lock()
+            .map_err(|_| "driver lock poisoned")?
+            .take();
+        if let Some(task) = task {
+            let _ = self.inner.cmd_tx.send(RuntimeCommand::Shutdown);
+            task.await.map_err(|error| error.to_string())??;
+        }
+        Ok(())
     }
 
     /// Cheap per-frame read handles.
@@ -348,6 +410,9 @@ impl Runtime {
 
     /// Save the conversation as a named thread and make it the current one.
     pub fn save_thread(&self, name: &str) -> Result<(), String> {
+        if self.uses_jsonl() {
+            return Err("Legacy snapshot or context operation unavailable in JSONL mode".into());
+        }
         let mem = self.inner.memory.read().expect("memory lock poisoned");
         agent_oxide::persistence::save_conversation(
             name,
@@ -366,6 +431,9 @@ impl Runtime {
 
     /// Replace the conversation with a saved thread and make it current.
     pub fn resume_thread(&self, name: &str) -> Result<(), String> {
+        if self.uses_jsonl() {
+            return Err("Legacy snapshot or context operation unavailable in JSONL mode".into());
+        }
         let loaded = agent_oxide::persistence::load_conversation(
             name,
             &self.inner.workspace_root,
@@ -383,6 +451,9 @@ impl Runtime {
 
     /// List saved threads.
     pub fn list_threads(&self) -> Result<Vec<ThreadInfo>, String> {
+        if self.uses_jsonl() {
+            return Err("Legacy snapshot or context operation unavailable in JSONL mode".into());
+        }
         agent_oxide::persistence::list_threads(
             &self.inner.workspace_root,
             &self.inner.persistence_config,
@@ -394,6 +465,9 @@ impl Runtime {
     /// and inject its instructions into memory immediately. Returns the
     /// skill description on success.
     pub fn load_skill(&self, name: &str) -> Result<String, String> {
+        if self.uses_jsonl() {
+            return Err("Legacy snapshot or context operation unavailable in JSONL mode".into());
+        }
         let skill = self
             .inner
             .skill_registry
@@ -474,7 +548,11 @@ impl Runtime {
 /// Cancellation is handled via `JoinHandle::abort()`. Since the agent's own
 /// run loop periodically `.await`s (network I/O), abort takes effect
 /// quickly.
-async fn driver(inner: Arc<RuntimeInner>, mut cmd_rx: mpsc::UnboundedReceiver<RuntimeCommand>) {
+async fn driver(
+    inner: Arc<RuntimeInner>,
+    mut cmd_rx: mpsc::UnboundedReceiver<RuntimeCommand>,
+    agent: Arc<Agent<DeepSeekClient>>,
+) {
     let mut current_run: Option<tokio::task::JoinHandle<()>> = None;
 
     while let Some(cmd) = cmd_rx.recv().await {
@@ -494,7 +572,7 @@ async fn driver(inner: Arc<RuntimeInner>, mut cmd_rx: mpsc::UnboundedReceiver<Ru
                 // (`run_with_events` pushes the user message to memory internally)
                 // Auto-save is handled by PersistenceHook::on_run_finish.
                 let tx = inner.agent_tx.clone();
-                let agent = Arc::clone(&inner.agent);
+                let agent = Arc::clone(&agent);
 
                 let handle = tokio::spawn(async move {
                     let result =
@@ -677,6 +755,11 @@ async fn driver(inner: Arc<RuntimeInner>, mut cmd_rx: mpsc::UnboundedReceiver<Ru
                 });
             }
 
+            RuntimeCommand::SaveSession(_)
+            | RuntimeCommand::ListSessions
+            | RuntimeCommand::OpenSession(_) => {
+                tracing::warn!("session command requires JSONL mode");
+            }
             RuntimeCommand::Shutdown => {
                 tracing::debug!("Shutdown command received; saving conversation");
                 // Save conversation before exiting.

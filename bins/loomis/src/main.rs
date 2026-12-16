@@ -104,8 +104,11 @@ async fn main() {
     let runtime = match Runtime::build(
         CoreConfig::new(&api_key, &cwd)
             .model(&model)
-            .flash_model(&flash_model),
-    ) {
+            .flash_model(&flash_model)
+            .jsonl(std::env::var("LOOMIS_JSONL").as_deref() == Ok("1")),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(error = %e, "Failed to build agent runtime");
@@ -123,11 +126,20 @@ async fn main() {
     );
 
     let model = runtime.ui().model.clone();
-    match tui::run(runtime, cwd, &model) {
+    let result = tui::run(runtime.clone(), cwd, &model);
+    let shutdown = runtime.shutdown_and_wait().await;
+    if let Err(error) = &shutdown {
+        tracing::error!(%error,"Runtime shutdown failed");
+        eprintln!("error: session shutdown failed: {error}");
+    }
+    match result {
         Ok(()) => {}
         Err(e) => {
             tracing::error!(error = %e, "TUI error");
             eprintln!("error: TUI failed: {e}");
         }
+    }
+    if shutdown.is_err() {
+        std::process::exit(1)
     }
 }

@@ -25,6 +25,8 @@ pub struct CoreConfig {
     /// Persistence layout (defaults to the Loomis `.loomis/threads` /
     /// `.loomis/current` convention).
     pub persistence: PersistenceConfig,
+    /// Explicit JSONL integration mode. Normal sessions use the legacy snapshot backend.
+    pub jsonl: bool,
 }
 
 impl CoreConfig {
@@ -35,6 +37,7 @@ impl CoreConfig {
             model: DEFAULT_MODEL.into(),
             flash_model: DEFAULT_FLASH_MODEL.into(),
             sandbox: None,
+            jsonl: false,
             persistence: PersistenceConfig {
                 threads_dir: ".loomis/threads".into(),
                 current_thread_file: ".loomis/current".into(),
@@ -56,6 +59,12 @@ impl CoreConfig {
 
     pub fn sandbox(mut self, config: SandboxConfig) -> Self {
         self.sandbox = Some(config);
+        self
+    }
+
+    /// Enable the opt-in session path under the configured thread directory.
+    pub fn jsonl(mut self, enabled: bool) -> Self {
+        self.jsonl = enabled;
         self
     }
 

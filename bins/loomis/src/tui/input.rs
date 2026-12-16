@@ -766,6 +766,25 @@ impl App {
         };
 
         // ── Argument-taking commands ──
+        if self.runtime.uses_jsonl() {
+            match cmd {
+                "/save" => {
+                    return Some(Some(RuntimeCommand::SaveSession(
+                        (!rest.is_empty()).then(|| rest.to_string()),
+                    )));
+                }
+                "/new" => return Some(Some(RuntimeCommand::ClearConversation)),
+                "/plan" | "/approve" | "/skill" => {
+                    self.messages.push(ChatMessage::Error {
+                        content: "Dynamic context commands are disabled in JSONL integration mode."
+                            .into(),
+                        timestamp: ChatMessage::now_timestamp(),
+                    });
+                    return Some(None);
+                }
+                _ => {}
+            }
+        }
         if cmd == "/save" {
             let name = rest;
             if name.is_empty() || !is_valid_thread_name(name) {
@@ -1074,7 +1093,7 @@ impl App {
                 None
             }
             KeyCode::Enter => {
-                let name = picker.threads[picker.selected].name.clone();
+                let name = picker.threads[picker.selected].key().to_owned();
                 self.thread_picker = None;
                 self.do_resume(&name)
             }
@@ -1098,6 +1117,9 @@ impl App {
     ///
     /// Shared by the picker (`Enter`) and the `/resume <name>` slash command.
     fn do_resume(&mut self, name: &str) -> Option<RuntimeCommand> {
+        if self.runtime.uses_jsonl() {
+            return Some(RuntimeCommand::OpenSession(name.into()));
+        }
         // The memory overwrite + current-thread marker happen in the
         // runtime; the TUI rebuilds its display from the loaded memory.
         match self.runtime.resume_thread(name) {
@@ -1124,10 +1146,17 @@ impl App {
 
     /// Opens the thread picker overlay with all saved conversations.
     fn open_thread_picker(&mut self) {
+        if self.runtime.uses_jsonl() {
+            self.runtime.send(RuntimeCommand::ListSessions);
+            return;
+        }
         match self.runtime.list_threads() {
             Ok(threads) if !threads.is_empty() => {
                 self.thread_picker = Some(super::messages::ThreadPicker {
-                    threads,
+                    threads: threads
+                        .into_iter()
+                        .map(super::messages::ThreadRow::Snapshot)
+                        .collect(),
                     selected: 0,
                 });
             }
@@ -1142,6 +1171,58 @@ impl App {
                     content: e, // already "Error listing threads: …"
                     timestamp: ChatMessage::now_timestamp(),
                 });
+            }
+        }
+    }
+
+    /// Apply only confirmed asynchronous session operations to the UI.
+    pub(super) fn apply_session_notice(&mut self, notice: loomis_core::SessionNotice) {
+        use loomis_core::SessionNotice;
+        let timestamp = ChatMessage::now_timestamp();
+        match notice {
+            SessionNotice::Opened(id) => {
+                self.thread_picker = None;
+                self.intervene_selection = None;
+                if self.intervene_text_mode {
+                    self.input = std::mem::take(&mut self.intervene_saved_input);
+                    self.input_cursor = self.intervene_saved_cursor;
+                    self.intervene_text_mode = false;
+                }
+                self.selection = None;
+                self.pending_shell_confirm = None;
+                self.conversation_title = Some(id.clone());
+                self.last_submitted_input = None;
+                self.rebuild_messages_from_memory();
+                self.messages.insert(
+                    0,
+                    ChatMessage::System {
+                        content: format!("JSONL session {id}"),
+                        timestamp,
+                    },
+                );
+            }
+            SessionNotice::Saved(id) => self.messages.push(ChatMessage::System {
+                content: format!("Session {id} saved."),
+                timestamp,
+            }),
+            SessionNotice::Error(content) => self
+                .messages
+                .push(ChatMessage::Error { content, timestamp }),
+            SessionNotice::Listed(rows) => {
+                if rows.is_empty() {
+                    self.messages.push(ChatMessage::System {
+                        content: "No saved sessions.".into(),
+                        timestamp,
+                    })
+                } else {
+                    self.thread_picker = Some(super::messages::ThreadPicker {
+                        threads: rows
+                            .into_iter()
+                            .map(|(id, title)| super::messages::ThreadRow::Session(id, title))
+                            .collect(),
+                        selected: 0,
+                    })
+                }
             }
         }
     }

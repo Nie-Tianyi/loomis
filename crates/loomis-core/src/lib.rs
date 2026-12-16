@@ -34,7 +34,7 @@ pub use agent_oxide::sandbox::shell_filter::{CommandVerdict, ShellFilter};
 pub use agent_oxide::skills::{ActiveSkills, SkillRegistry};
 pub use config::{CoreConfig, DEFAULT_FLASH_MODEL, DEFAULT_MODEL};
 pub use hooks::PlanModeState;
-pub use runtime::{ApproveOutcome, Runtime, RuntimeCommand, UiState};
+pub use runtime::{ApproveOutcome, Runtime, RuntimeCommand, SessionNotice, UiState};
 pub use tools::{TODO_MARKER, TodoItem};
 
 /// Whether `name` is a valid thread name — non-empty and unchanged by
