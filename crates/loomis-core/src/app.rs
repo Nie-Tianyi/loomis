@@ -607,9 +607,9 @@ mod tests {
     /// a network client request, or production session switching.
     #[tokio::test]
     async fn in_ram_session_restores_input_after_step_limit() {
-        use agent_oxide::{events::EventKind, in_ram::InRamStore, persistence::Session};
+        use agent_oxide::{events::EventKind, in_ram::InRAMStore, persistence::Session};
         // A zero-step run terminates after recording its user turn.
-        let store = Arc::new(InRamStore::new());
+        let store = Arc::new(InRAMStore::new());
         let session = Session::create(store.clone()).await.unwrap();
         let id = session.id();
         let context = EngineContext::from_session(
