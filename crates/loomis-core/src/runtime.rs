@@ -3,7 +3,7 @@
 //! The [`Runtime`] owns the agent, its shared state, and the background
 //! driver task. Frontends send [`RuntimeCommand`]s, consume the
 //! [`AgentEvent`](crate::AgentEvent) stream, and call the sync façade
-//! methods for quick operations (save/resume/skills/plan mode/…).
+//! methods for quick queries. Session operations complete via [`SessionNotice`].
 //!
 //! ## Channel topology
 //!
@@ -14,31 +14,30 @@
 //! agent_rx ←────── AgentEvent ──────── agent_tx (agent loop + SandboxHook + user cmds)
 //! ```
 //!
-//! Everything blocking (agent loop, interventions, shell commands) happens
-//! inside the driver task, so a frontend's event loop never stalls.
+//! The driver drains in-flight work before handing off session ownership.
+//! Synchronous approvals and shell commands use the blocking pool.
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::SystemTime;
 
 use agent_oxide::deepseek::DeepSeekClient;
-use agent_oxide::engine::{Agent, AgentEvent, CallOrigin, ResponseRouter};
+use agent_oxide::engine::{Agent, AgentEvent, ResponseRouter};
 use agent_oxide::memory::{Memory, PendingHints, SharedMemory};
 use agent_oxide::observability::TraceStore;
-use agent_oxide::persistence::PersistenceConfig;
-use agent_oxide::provider::{Message, Role};
+
+use agent_oxide::provider::Role;
 use agent_oxide::sandbox::shell_filter::{CommandVerdict, ShellFilter};
 use agent_oxide::skills::{ActiveSkills, SkillRegistry};
 use futures_util::FutureExt;
 use tokio::sync::mpsc;
 
+use crate::InterventionResponse;
 use crate::app::{self, AgentKit};
 use crate::config::CoreConfig;
-use crate::hooks::{PlanModeState, SYSPROMPT_MARKER, insert_before_history};
+use crate::hooks::PlanModeState;
 use crate::tools::{TodoItem, archive_plan};
 use crate::user_shell::execute_shell_command;
-use crate::{InterventionResponse, ThreadInfo};
 
 mod sessions;
 pub use sessions::SessionNotice;
@@ -53,9 +52,13 @@ pub enum RuntimeCommand {
     RunAgent(String),
     /// User typed !command — execute shell command asynchronously.
     RunShell(String),
+    /// Queue a skill activation at a complete tool boundary.
+    LoadSkill(String),
     /// Cancel the currently-running generation.
     CancelGeneration,
-    /// Reset conversation, preserving system prompt.
+    /// Retire active context while keeping the session ID and recorded history.
+    ClearContext,
+    /// Start a new session, preserving the workspace seed.
     ClearConversation,
     /// User responded to an intervention prompt.
     InterventionResponse {
@@ -87,7 +90,7 @@ struct RuntimeInner {
     /// Transferred to the driver once on spawn.
     agent: Mutex<Option<Agent<DeepSeekClient>>>,
     /// Active only when the integration path was explicitly selected.
-    sessions: Option<Sessions>,
+    sessions: Sessions,
     /// Awaited after terminal cleanup to surface final synchronization errors.
     driver: Mutex<Option<tokio::task::JoinHandle<Result<(), String>>>>,
     memory: SharedMemory,
@@ -114,8 +117,6 @@ struct RuntimeInner {
     /// Queue for user hints injected during active agent runs.
     /// Drained by the agent loop before each LLM call.
     pending_hints: PendingHints,
-    /// Persistence config — directory layout and naming for thread storage.
-    persistence_config: PersistenceConfig,
     /// Shared todo list state — written by [`TodoTool`](crate::tools::TodoTool),
     /// read by frontends.
     todos: Arc<RwLock<Vec<TodoItem>>>,
@@ -150,7 +151,6 @@ pub struct UiState {
     pub subagent_names: Vec<String>,
     pub todos: Arc<RwLock<Vec<TodoItem>>>,
     pub pending_hints: PendingHints,
-    pub persistence_config: PersistenceConfig,
     pub trace_store: Arc<TraceStore>,
     pub plan_mode: Arc<PlanModeState>,
     pub plan_dir: PathBuf,
@@ -201,9 +201,7 @@ impl Runtime {
     /// Assemble the agent (tools, hooks, sandbox, channels).
     /// JSONL setup awaits exclusive creation and synchronization.
     pub async fn build(config: CoreConfig) -> Result<Self, BuildError> {
-        let sessions = config
-            .jsonl
-            .then(|| Sessions::new(config.workspace_root.join(&config.persistence.threads_dir)));
+        let sessions = Sessions::new(config.workspace_root.join(&config.sessions_dir));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<RuntimeCommand>();
         let kit: AgentKit = app::assemble(
             &config.api_key,
@@ -211,8 +209,7 @@ impl Runtime {
             &config.model,
             &config.flash_model,
             &config.resolve_sandbox(),
-            &config.persistence,
-            sessions.as_ref(),
+            &sessions,
         )
         .await?;
         let AgentKit {
@@ -224,7 +221,6 @@ impl Runtime {
             agent_tx,
             response_router,
             pending_hints,
-            persistence_config,
             todos,
             trace_store,
             plan_mode,
@@ -236,17 +232,6 @@ impl Runtime {
             shell_runner,
         } = kit;
 
-        // Fresh session: reset the current-thread marker so PersistenceHook's
-        // on_run_start treats the first query as a new conversation and
-        // generates a title for it. (A leftover name from a previous session
-        // must not hijack the new conversation.)
-        if sessions.is_none() {
-            let _ = agent_oxide::persistence::write_current_thread_name(
-                &persistence_config.default_thread_name,
-                &config.workspace_root,
-                &persistence_config,
-            );
-        }
         Ok(Self {
             inner: Arc::new(RuntimeInner {
                 agent: Mutex::new(Some(agent)),
@@ -261,7 +246,6 @@ impl Runtime {
                 rx_pair: Mutex::new(Some((cmd_rx, agent_rx))),
                 response_router,
                 pending_hints,
-                persistence_config,
                 todos,
                 trace_store,
                 plan_mode,
@@ -295,26 +279,17 @@ impl Runtime {
             .expect("agent lock poisoned")
             .take()
             .expect("agent already taken");
-        let task = tokio::spawn(async move {
-            if let Some(sessions) = &inner.sessions {
-                sessions::drive(&inner, sessions, agent, cmd_rx).await
-            } else {
-                driver(inner, cmd_rx, Arc::new(agent)).await;
-                Ok(())
-            }
-        });
+        let task =
+            tokio::spawn(
+                async move { sessions::drive(&inner, &inner.sessions, agent, cmd_rx).await },
+            );
         *self.inner.driver.lock().expect("driver lock poisoned") = Some(task);
         agent_rx
     }
 
-    /// True when slash commands use the asynchronous session driver.
-    pub fn uses_jsonl(&self) -> bool {
-        self.inner.sessions.is_some()
-    }
-
     /// Poll for the next session response without blocking the UI thread.
     pub fn session_notice(&self) -> Option<SessionNotice> {
-        self.inner.sessions.as_ref()?.receive()
+        self.inner.sessions.receive()
     }
 
     /// Stop the driver, drain the writer and return any close or task error.
@@ -341,7 +316,6 @@ impl Runtime {
             subagent_names: self.inner.subagent_names.clone(),
             todos: self.inner.todos.clone(),
             pending_hints: self.inner.pending_hints.clone(),
-            persistence_config: self.inner.persistence_config.clone(),
             trace_store: self.inner.trace_store.clone(),
             plan_mode: self.inner.plan_mode.clone(),
             plan_dir: self.inner.plan_dir.clone(),
@@ -400,94 +374,16 @@ impl Runtime {
     /// hints must not be pushed straight into memory mid-tool-call (that
     /// would violate the provider API contract).
     pub fn inject_hint(&self, text: String) {
-        let mut pending = self
+        let queued = self
             .inner
-            .pending_hints
-            .lock()
-            .expect("pending hints lock poisoned");
-        pending.push(Message::new(Role::User, text));
-    }
-
-    /// Save the conversation as a named thread and make it the current one.
-    pub fn save_thread(&self, name: &str) -> Result<(), String> {
-        if self.uses_jsonl() {
-            return Err("Legacy snapshot or context operation unavailable in JSONL mode".into());
+            .memory
+            .read()
+            .and_then(|snapshot| self.inner.pending_hints.push(snapshot.context_id(), text));
+        if let Err(error) = queued {
+            self.inner
+                .sessions
+                .notify(SessionNotice::Error(error.to_string()));
         }
-        let mem = self.inner.memory.read().expect("memory lock poisoned");
-        agent_oxide::persistence::save_conversation(
-            name,
-            &self.inner.workspace_root,
-            &mem,
-            &self.inner.persistence_config,
-        )
-        .map_err(|e| format!("Failed to save: {e}"))?;
-        let _ = agent_oxide::persistence::write_current_thread_name(
-            name,
-            &self.inner.workspace_root,
-            &self.inner.persistence_config,
-        );
-        Ok(())
-    }
-
-    /// Replace the conversation with a saved thread and make it current.
-    pub fn resume_thread(&self, name: &str) -> Result<(), String> {
-        if self.uses_jsonl() {
-            return Err("Legacy snapshot or context operation unavailable in JSONL mode".into());
-        }
-        let loaded = agent_oxide::persistence::load_conversation(
-            name,
-            &self.inner.workspace_root,
-            &self.inner.persistence_config,
-        )
-        .map_err(|e| format!("Failed to resume \"{name}\": {e}"))?;
-        *self.inner.memory.write().expect("memory lock poisoned") = loaded;
-        let _ = agent_oxide::persistence::write_current_thread_name(
-            name,
-            &self.inner.workspace_root,
-            &self.inner.persistence_config,
-        );
-        Ok(())
-    }
-
-    /// List saved threads.
-    pub fn list_threads(&self) -> Result<Vec<ThreadInfo>, String> {
-        if self.uses_jsonl() {
-            return Err("Legacy snapshot or context operation unavailable in JSONL mode".into());
-        }
-        agent_oxide::persistence::list_threads(
-            &self.inner.workspace_root,
-            &self.inner.persistence_config,
-        )
-        .map_err(|e| format!("Error listing threads: {e}"))
-    }
-
-    /// Activate a skill: add it to the active set for SkillHook to maintain
-    /// and inject its instructions into memory immediately. Returns the
-    /// skill description on success.
-    pub fn load_skill(&self, name: &str) -> Result<String, String> {
-        if self.uses_jsonl() {
-            return Err("Legacy snapshot or context operation unavailable in JSONL mode".into());
-        }
-        let skill = self
-            .inner
-            .skill_registry
-            .by_name(name)
-            .ok_or_else(|| format!("Unknown skill \"{name}\""))?;
-        // Add to active skills for the hook to maintain.
-        if let Ok(mut active) = self.inner.active_skills.write() {
-            active.insert(skill.name.clone(), skill.content.clone());
-        }
-        // Inject directly into memory for immediate effect. Use
-        // insert_before_history so the message lands at the tail of the
-        // System block (SkillHook will clean it up and re-insert on the
-        // next on_llm_start). Must use the framework SKILL_MARKER format
-        // so the hook's drain (starts_with "[SKILL]") recognises it.
-        let msg = format!("{}\n\n{}", agent_oxide::skills::SKILL_MARKER, skill.content);
-        {
-            let mut mem = self.inner.memory.write().expect("memory lock poisoned");
-            insert_before_history(&mut mem.messages, Message::new(Role::System, msg));
-        }
-        Ok(skill.description.clone())
     }
 
     /// Toggle plan mode — the shared atomic backing PlanModeHook.
@@ -533,261 +429,5 @@ impl Runtime {
     /// with an optional trailing user instruction appended.
     pub fn init_prompt(&self, extra: Option<&str>) -> String {
         app::init_prompt(extra)
-    }
-}
-
-// ── Driver task ────────────────────────────────────────────────────────────
-
-/// Background task that processes [`RuntimeCommand`]s and manages the agent
-/// lifecycle.
-///
-/// When a [`RuntimeCommand::RunAgent`] arrives, the user message is pushed
-/// to memory and a new tokio task calls `Agent::run_with_events()`. Events
-/// flow back to the frontend through `agent_tx`.
-///
-/// Cancellation is handled via `JoinHandle::abort()`. Since the agent's own
-/// run loop periodically `.await`s (network I/O), abort takes effect
-/// quickly.
-async fn driver(
-    inner: Arc<RuntimeInner>,
-    mut cmd_rx: mpsc::UnboundedReceiver<RuntimeCommand>,
-    agent: Arc<Agent<DeepSeekClient>>,
-) {
-    let mut current_run: Option<tokio::task::JoinHandle<()>> = None;
-
-    while let Some(cmd) = cmd_rx.recv().await {
-        match cmd {
-            RuntimeCommand::RunAgent(input) => {
-                tracing::debug!(
-                    input_len = input.chars().count(),
-                    "RunAgent command received; spawning agent task",
-                );
-
-                // If a previous run is still active, cancel it.
-                if let Some(h) = current_run.take() {
-                    h.abort();
-                }
-
-                // Spawn the agent in a background task.
-                // (`run_with_events` pushes the user message to memory internally)
-                // Auto-save is handled by PersistenceHook::on_run_finish.
-                let tx = inner.agent_tx.clone();
-                let agent = Arc::clone(&agent);
-
-                let handle = tokio::spawn(async move {
-                    let result =
-                        std::panic::AssertUnwindSafe(agent.run_with_events(&input, tx.clone()))
-                            .catch_unwind()
-                            .await;
-                    match result {
-                        // Normal completion — PersistenceHook already saved the
-                        // conversation in on_run_finish, and the agent loop
-                        // already emitted RunCompleted/RunFailed + Done events.
-                        Ok(Ok(_)) => {
-                            tracing::debug!("Agent task finished normally");
-                        }
-                        Ok(Err(e)) => {
-                            tracing::error!(error = %e, "Agent run failed");
-                        }
-                        // Panic inside the agent loop: tokio would otherwise
-                        // swallow it silently. Log it and tell the frontend so
-                        // the user isn't left in a stuck "streaming" state.
-                        Err(payload) => {
-                            let msg = agent_oxide::engine::panic_message(payload.as_ref());
-                            tracing::error!(panic = %msg, "Agent task panicked");
-                            let _ = tx.send(AgentEvent::RunFailed {
-                                error: format!("Agent task panicked: {msg}"),
-                            });
-                            let _ = tx.send(AgentEvent::Done);
-                        }
-                    }
-                });
-
-                current_run = Some(handle);
-            }
-
-            RuntimeCommand::CancelGeneration => {
-                tracing::debug!("CancelGeneration command received");
-                if let Some(h) = current_run.take() {
-                    h.abort();
-                    // The agent task is killed immediately — no hooks can run.
-                    // Emit cancellation events so the frontend shows proper
-                    // feedback.
-                    let _ = inner.agent_tx.send(AgentEvent::Cancelled);
-                    let _ = inner.agent_tx.send(AgentEvent::Done);
-                }
-            }
-
-            RuntimeCommand::ClearConversation => {
-                tracing::debug!("ClearConversation command received");
-                // Cancel any active generation.
-                if let Some(h) = current_run.take() {
-                    h.abort();
-                }
-
-                // Drain memory — preserve only the core system prompts
-                // (identified by the [SYSPROMPT] marker).  Everything else
-                // is regenerated on the next run: injector hooks
-                // (SkillHook, ProfileHook, TodoListHook, PlanModeHook)
-                // rebuild their marker messages from canonical state on
-                // the first `on_llm_start`, and compaction summaries are
-                // stale once the conversation is cleared.
-                let mut mem = inner.memory.write().expect("memory lock poisoned");
-                let system_msgs: Vec<Message> = mem
-                    .to_context_vec()
-                    .into_iter()
-                    .filter(|m| m.role == Role::System && m.content.starts_with(SYSPROMPT_MARKER))
-                    .collect();
-                let preserved = system_msgs.len();
-                *mem = Memory::new();
-                for msg in system_msgs {
-                    mem.push(msg);
-                }
-                drop(mem); // release write lock before read-lock for save
-
-                // Reset the current-thread marker so the next run starts a
-                // fresh titled conversation (today `/new` is the only sender).
-                let _ = agent_oxide::persistence::write_current_thread_name(
-                    &inner.persistence_config.default_thread_name,
-                    &inner.workspace_root,
-                    &inner.persistence_config,
-                );
-
-                // Persist the cleared state.
-                {
-                    let mem = inner.memory.read().expect("memory lock poisoned");
-                    let name = agent_oxide::persistence::default_thread_name(
-                        &inner.workspace_root,
-                        &inner.persistence_config,
-                    );
-                    match agent_oxide::persistence::save_conversation(
-                        &name,
-                        &inner.workspace_root,
-                        &mem,
-                        &inner.persistence_config,
-                    ) {
-                        Ok(()) => {
-                            tracing::debug!(preserved = preserved, "Cleared conversation persisted",)
-                        }
-                        Err(e) => tracing::error!(
-                            name = %name,
-                            error = %e,
-                            "Failed to persist cleared conversation",
-                        ),
-                    }
-                }
-            }
-
-            RuntimeCommand::InterventionResponse {
-                request_id,
-                response,
-            } => {
-                tracing::debug!(
-                    request_id = %request_id.chars().take(12).collect::<String>(),
-                    "InterventionResponse command received",
-                );
-                // Route the response to the correct requester
-                // (SandboxHook, AskUserQuestionTool, …) via the
-                // shared router.  The router removes the sender
-                // from its map and delivers the response.
-                inner.response_router.route(&request_id, response);
-            }
-
-            RuntimeCommand::RunShell(command) => {
-                tracing::debug!(
-                    cmd = %command.chars().take(200).collect::<String>(),
-                    "RunShell command received",
-                );
-                // Execute the shell command asynchronously — do NOT block
-                // the driver or the frontend thread. The command runs
-                // in a blocking thread; when it completes, output is
-                // pushed to memory and sent to the frontend for display.
-                //
-                // Use unified ToolCall / ToolSuccessful events with User origin
-                // instead of the old ShellRunning / ShellOutput events.
-                let shell_id = format!(
-                    "shell-{:x}",
-                    SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0)
-                );
-
-                // Notify the frontend that the command is starting.
-                let _ = inner.agent_tx.send(AgentEvent::ToolCall {
-                    id: shell_id.clone(),
-                    name: "shell".into(),
-                    arguments: command.clone(),
-                    origin: CallOrigin::User,
-                });
-
-                let tx = inner.agent_tx.clone();
-                let mem = inner.memory.clone();
-                let runner = inner.shell_runner.clone();
-                let cmd_for_blocking = command.clone();
-                let sid = shell_id.clone();
-
-                tokio::spawn(async move {
-                    let output = tokio::task::spawn_blocking(move || {
-                        execute_shell_command(&runner, &cmd_for_blocking)
-                    })
-                    .await
-                    .unwrap_or_else(|e| format!("Task panicked: {e}"));
-
-                    // Push into shared memory so the LLM sees it
-                    {
-                        let mut mem = mem.write().expect("memory lock poisoned");
-                        mem.push(Message::new(
-                            Role::User,
-                            format!(
-                                "User ran shell command: `{}`\n\nOutput:\n{}",
-                                command, output
-                            ),
-                        ));
-                    }
-
-                    // Send result to frontend for display
-                    let _ = tx.send(AgentEvent::ToolSuccessful {
-                        id: sid,
-                        name: "shell".into(),
-                        output,
-                    });
-                });
-            }
-
-            RuntimeCommand::SaveSession(_)
-            | RuntimeCommand::ListSessions
-            | RuntimeCommand::OpenSession(_) => {
-                tracing::warn!("session command requires JSONL mode");
-            }
-            RuntimeCommand::Shutdown => {
-                tracing::debug!("Shutdown command received; saving conversation");
-                // Save conversation before exiting.
-                {
-                    let mem = inner.memory.read().expect("memory lock poisoned");
-                    let name = agent_oxide::persistence::default_thread_name(
-                        &inner.workspace_root,
-                        &inner.persistence_config,
-                    );
-                    if let Err(e) = agent_oxide::persistence::save_conversation(
-                        &name,
-                        &inner.workspace_root,
-                        &mem,
-                        &inner.persistence_config,
-                    ) {
-                        tracing::error!(
-                            name = %name,
-                            error = %e,
-                            "Failed to save conversation on exit",
-                        );
-                    }
-                }
-
-                if let Some(h) = current_run.take() {
-                    h.abort();
-                }
-                break;
-            }
-        }
     }
 }

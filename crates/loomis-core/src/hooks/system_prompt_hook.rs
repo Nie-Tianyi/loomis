@@ -1,4 +1,4 @@
-//! Hook that seeds the initial system messages into memory on first run.
+//! Hook that seeds the initial system messages into memory at creation and after a clear.
 //!
 //! Pushes three `Role::System` messages:
 //! 1. Main system prompt (from `prompts/system.md` with dynamic tool list)
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_oxide::engine::AgentHook;
-use agent_oxide::memory::SharedMemory;
+
 use agent_oxide::provider::{Message, Role};
 use agent_oxide::skills::SkillRegistry;
 use agent_oxide::subagent::SubagentRegistry;
@@ -21,7 +21,7 @@ use agent_oxide::subagent::SubagentRegistry;
 /// Marker prefix that identifies core system prompt messages.
 ///
 /// Used for content-based dedup (replaces the previous `AtomicBool` guard —
-/// see [`SystemPromptHook::on_run_start`]) and for selective preservation
+/// see [`SystemPromptHook::context_patch`]) and for selective preservation
 /// across `/new` in frontends.  Follows the same convention as `[SKILL]`,
 /// `[PROFILE]`, `[TODO]`, and `[PLAN_MODE]`.
 pub(crate) const SYSPROMPT_MARKER: &str = "[SYSPROMPT]";
@@ -34,7 +34,7 @@ const PROJECT_RULES_FILES: &[&str] = &["LOOMIS.md", "AGENTS.md", "CLAUDE.md"];
 
 // ── SystemPromptHook ─────────────────────────────────────────────────────────────
 
-/// Seeds the three initial system messages on `on_run_start`.
+/// Seeds the three initial system messages on `context_patch`.
 ///
 /// Deduplication is content-based: if any `[SYSPROMPT]` message is already
 /// present in memory (survived `/new`, or was loaded from a saved
@@ -64,22 +64,10 @@ impl SystemPromptHook {
     }
 }
 
-#[agent_oxide::async_trait]
-impl AgentHook for SystemPromptHook {
-    async fn on_run_start(&self, _session_id: &str, _user_input: &str, memory: &SharedMemory) {
-        let mut mem = memory.write().expect("memory lock poisoned");
-
-        // Content-based dedup: skip if core system prompts are already
-        // present (survived /new, loaded from disk, etc.).
-        let already_seeded = mem
-            .messages
-            .iter()
-            .any(|m| m.role == Role::System && m.content.starts_with(SYSPROMPT_MARKER));
-        if already_seeded {
-            tracing::debug!("System prompts already seeded (marker found), skipping");
-            return;
-        }
-
+impl SystemPromptHook {
+    /// Collect the workspace seed once before the session is created.
+    pub fn initial_messages(&self) -> Vec<Message> {
+        let mut mem = Vec::new();
         // 1. Main system prompt (dynamic tool list + skill list + subagent list)
         mem.push(Message::new(
             Role::System,
@@ -110,11 +98,29 @@ impl AgentHook for SystemPromptHook {
             ));
         }
 
-        tracing::debug!(
-            chars = mem.messages.iter().map(|m| m.content.len()).sum::<usize>(),
-            tools = self.tool_names.len(),
-            "Seeded initial system messages",
-        );
+        mem
+    }
+}
+
+#[agent_oxide::async_trait]
+impl AgentHook for SystemPromptHook {
+    async fn context_patch(
+        &self,
+        mem: &agent_oxide::Memory,
+    ) -> Result<Option<agent_oxide::memory::ContextPatch>, agent_oxide::AgentError> {
+        if mem
+            .messages()
+            .iter()
+            .any(|m| m.role == Role::System && m.content.starts_with(SYSPROMPT_MARKER))
+        {
+            return Ok(None);
+        }
+        let contents = self
+            .initial_messages()
+            .into_iter()
+            .map(|msg| msg.content)
+            .collect();
+        Ok(mem.system_patch("system_prompt", SYSPROMPT_MARKER, contents)?)
     }
 }
 
@@ -327,7 +333,7 @@ fn try_load_project_rules(workspace_root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, RwLock};
+    use std::sync::Arc;
 
     use agent_oxide::memory::Memory;
 
@@ -342,25 +348,21 @@ mod tests {
         )
     }
 
-    fn make_memory() -> SharedMemory {
-        Arc::new(RwLock::new(Memory::new()))
-    }
-
     /// All seeded messages must carry the `[SYSPROMPT]` marker so they can
     /// be detected for dedup and selective preservation.
     #[tokio::test]
     async fn seeds_marked_system_prompts_on_empty_memory() {
         let hook = make_hook();
-        let memory = make_memory();
+        let mut memory = Memory::new();
 
-        hook.on_run_start("test", "hello", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
 
-        let mem = memory.read().unwrap();
+        let mem = &memory;
         assert!(
-            !mem.messages.is_empty(),
+            !mem.messages().is_empty(),
             "expected system prompts to be seeded"
         );
-        for m in mem.messages.iter() {
+        for m in mem.messages().iter() {
             assert_eq!(m.role, Role::System);
             assert!(
                 m.content.starts_with(SYSPROMPT_MARKER),
@@ -377,11 +379,11 @@ mod tests {
     #[tokio::test]
     async fn skips_when_marker_already_present() {
         let hook = make_hook();
-        let memory = make_memory();
+        let mut memory = Memory::new();
 
         // Simulate a loaded conversation: one [SYSPROMPT] message + history.
         {
-            let mut mem = memory.write().unwrap();
+            let mem = &mut memory;
             mem.push(Message::new(
                 Role::System,
                 format!("{SYSPROMPT_MARKER}\n\nLoaded main prompt"),
@@ -390,25 +392,21 @@ mod tests {
             mem.push(Message::new(Role::User, "previous user message"));
         }
         let before: Vec<String> = memory
-            .read()
-            .unwrap()
-            .messages
+            .messages()
             .iter()
             .map(|m| m.content.clone())
             .collect();
 
-        hook.on_run_start("test", "new message", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
 
         let after: Vec<String> = memory
-            .read()
-            .unwrap()
-            .messages
+            .messages()
             .iter()
             .map(|m| m.content.clone())
             .collect();
         assert_eq!(
             before, after,
-            "on_run_start must be a no-op when [SYSPROMPT] is already present"
+            "context_patch must be a no-op when [SYSPROMPT] is already present"
         );
     }
 
@@ -416,13 +414,11 @@ mod tests {
     #[tokio::test]
     async fn repeated_calls_do_not_accumulate() {
         let hook = make_hook();
-        let memory = make_memory();
+        let mut memory = Memory::new();
 
-        hook.on_run_start("test", "hello", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
         let first_count = memory
-            .read()
-            .unwrap()
-            .messages
+            .messages()
             .iter()
             .filter(|m| m.content.starts_with(SYSPROMPT_MARKER))
             .count();
@@ -433,19 +429,17 @@ mod tests {
             "expected at least two core system prompts"
         );
 
-        hook.on_run_start("test", "again", &memory).await;
-        hook.on_run_start("test", "and again", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
 
         let sysprompt_count = memory
-            .read()
-            .unwrap()
-            .messages
+            .messages()
             .iter()
             .filter(|m| m.content.starts_with(SYSPROMPT_MARKER))
             .count();
         assert_eq!(
             sysprompt_count, first_count,
-            "repeated on_run_start must not add more system prompts"
+            "repeated context_patch must not add more system prompts"
         );
     }
 }

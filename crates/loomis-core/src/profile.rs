@@ -43,9 +43,7 @@ use serde::{Deserialize, Serialize};
 
 /// Prefix that identifies an injected `[PROFILE]` System message.
 ///
-/// Used by [`ProfileHook`](crate::hooks::ProfileHook) for idempotent
-/// remove-then-reinsert, following the same convention as
-/// `[SKILL:`, `[TODO]`, and `[PLAN_MODE]`.
+/// Identifies the System block refreshed by the profile hook.
 pub const PROFILE_MARKER: &str = "[PROFILE]";
 
 // ── Verbosity ───────────────────────────────────────────────────────────────
@@ -259,7 +257,7 @@ fn profile_path(workspace_root: &Path) -> PathBuf {
 }
 
 /// Build the `[PROFILE]` System message injected by
-/// [`ProfileHook::on_llm_start`](crate::hooks::ProfileHook).
+/// [`ProfileHook::context_patch`](crate::hooks::ProfileHook).
 ///
 /// The message is intentionally compact (a few hundred characters)
 /// and only includes fields that help the LLM personalise its

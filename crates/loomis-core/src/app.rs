@@ -6,9 +6,9 @@ use std::sync::{Arc, RwLock};
 
 use agent_oxide::deepseek::DeepSeekClient;
 use agent_oxide::engine::{Agent, EngineContext};
-use agent_oxide::memory::{Memory, PendingHints, SharedMemory};
+use agent_oxide::memory::{PendingHints, SharedMemory};
 use agent_oxide::observability::TraceStore;
-use agent_oxide::persistence::PersistenceConfig;
+
 use agent_oxide::skills::SkillRegistry;
 use agent_oxide::subagent::{SubagentRegistry, SubagentTool};
 use agent_oxide::tools::ToolRegistry;
@@ -48,8 +48,6 @@ pub(crate) struct AgentKit {
     /// Queue for user hints injected during active agent runs.
     /// Drained by the agent loop before each LLM call.
     pub pending_hints: PendingHints,
-    /// Persistence config — directory layout and naming for thread storage.
-    pub persistence_config: PersistenceConfig,
     /// Shared todo list state — written by [`TodoTool`], read by frontend status bars.
     pub todos: Arc<RwLock<Vec<TodoItem>>>,
     /// Shared trace store — written by [`ObservabilityHook`], read by frontends.
@@ -216,7 +214,7 @@ pub(crate) fn init_prompt(extra: Option<&str>) -> String {
 /// 3. Skills             — discover from .loomis/skills/ and ~/.loomis/skills/
 /// 4. Tools              — file ops → subagent → meta → skill (see build_tool_registry)
 /// 5. LLM clients        — DeepSeek, subagent, profile, compaction
-/// 6. Hooks              — 10 hooks in registration order (see build_hooks)
+/// 6. Hooks              — 9 hooks in registration order
 /// 7. Engine context     — wire everything into Agent + EngineContext
 /// ```
 ///
@@ -227,12 +225,10 @@ pub(crate) async fn assemble(
     model: &str,
     flash_model: &str,
     sandbox_config: &SandboxConfig,
-    persistence_config: &PersistenceConfig,
-    sessions: Option<&crate::runtime::Sessions>,
+    sessions: &crate::runtime::Sessions,
 ) -> Result<AgentKit, BuildError> {
     // Own the config here so `clone()` below dereferences to the value
     // type (a `&T.clone()` would clone the reference).
-    let persistence_config = persistence_config.clone();
 
     // ── Channels ──────────────────────────────────────────────
     let (agent_tx, agent_rx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -312,7 +308,6 @@ pub(crate) async fn assemble(
     )));
 
     // ── Memory ───────────────────────────────────────────────
-    let memory: SharedMemory = Arc::new(std::sync::RwLock::new(Memory::new()));
 
     // ── Trace store (observability) ──────────────────────────
     let trace_store = Arc::new(TraceStore::new());
@@ -321,7 +316,6 @@ pub(crate) async fn assemble(
     let client = DeepSeekClient::new(api_key);
     let subagent_client = client.clone(); // clone before client is moved into EngineContext
     let profile_client = client.clone(); // clone for ProfileHook synthesis
-    let title_client = client.clone(); // clone for PersistenceHook title generation
     let compact_client = DeepSeekClient::new(api_key);
 
     // ── Subagent tools are registered below, after the parent tool set is
@@ -332,33 +326,30 @@ pub(crate) async fn assemble(
     let ask_tool = AskUserQuestionTool::new(response_router.clone(), agent_tx.clone());
     registry.register(Arc::new(ask_tool));
 
-    // Dynamic context tools are available after their write paths support replay.
-    if sessions.is_none() {
-        // TodoTool — lets the LLM manage a structured task list (plan).
-        let todo_tool = TodoTool::new(todo_state.clone());
-        registry.register(Arc::new(todo_tool));
+    // TodoTool — lets the LLM manage a structured task list (plan).
+    let todo_tool = TodoTool::new(todo_state.clone());
+    registry.register(Arc::new(todo_tool));
 
-        // EnterPlanModeTool — lets the LLM activate plan mode autonomously.
-        let enter_plan_tool = EnterPlanModeTool::new(plan_mode.clone(), plan_file_path.clone());
-        registry.register(Arc::new(enter_plan_tool));
+    // EnterPlanModeTool — lets the LLM activate plan mode autonomously.
+    let enter_plan_tool = EnterPlanModeTool::new(plan_mode.clone(), plan_file_path.clone());
+    registry.register(Arc::new(enter_plan_tool));
 
-        // ExitPlanModeTool — lets the LLM present the plan for user approval
-        // and deactivate plan mode. On approval, archives the plan to .loomis/plan/.
-        let exit_plan_tool = ExitPlanModeTool::new(
-            plan_mode.clone(),
-            plan_file_path.clone(),
-            plan_dir.clone(),
-            response_router.clone(),
-            agent_tx.clone(),
-        );
-        registry.register(Arc::new(exit_plan_tool));
+    // ExitPlanModeTool — lets the LLM present the plan for user approval
+    // and deactivate plan mode. On approval, archives the plan to .loomis/plan/.
+    let exit_plan_tool = ExitPlanModeTool::new(
+        plan_mode.clone(),
+        plan_file_path.clone(),
+        plan_dir.clone(),
+        response_router.clone(),
+        agent_tx.clone(),
+    );
+    registry.register(Arc::new(exit_plan_tool));
 
-        // SkillTool — lets the LLM load named skill instructions.
-        registry.register(Arc::new(SkillTool::new(
-            skill_registry.clone(),
-            active_skills.clone(),
-        )));
-    }
+    // SkillTool — lets the LLM load named skill instructions.
+    registry.register(Arc::new(SkillTool::new(
+        skill_registry.clone(),
+        active_skills.clone(),
+    )));
     // ── Subagent tools (Markdown-defined; one tool per definition) ──
     // Registered after all parent tools so the registry handed to
     // SubagentTool::new contains no subagent tools (the framework's
@@ -366,11 +357,36 @@ pub(crate) async fn assemble(
     // field fall back to `flash_model` — the same "subagents run on the
     // cheap model" behaviour as before 0.7.0.
     let mut subagent_names: Vec<String> = Vec::new();
-    for def in subagent_registry
-        .list()
+    // Parent tools need the live read handle before registering subagents.
+    let mut names = registry
         .iter()
-        .filter(|_| sessions.is_none())
-    {
+        .map(|(name, _)| name.to_string())
+        .collect::<Vec<_>>();
+    names.extend(
+        subagent_registry
+            .list()
+            .iter()
+            .filter(|d| !registry.has(&d.name))
+            .map(|d| d.name.clone()),
+    );
+    let system_prompt_hook = SystemPromptHook::new(
+        workspace_root.to_path_buf(),
+        names,
+        skill_registry.clone(),
+        Arc::new(subagent_registry.clone()),
+    );
+    let (system_prompt_hook, initial) = tokio::task::spawn_blocking(move || {
+        let initial = system_prompt_hook.initial_messages();
+        (system_prompt_hook, initial)
+    })
+    .await
+    .map_err(|e| BuildError::Engine(agent_oxide::AgentError::Memory(e.to_string())))?;
+    let session =
+        agent_oxide::persistence::Session::create_with_messages(sessions.store.clone(), initial)
+            .await
+            .map_err(|e| BuildError::Engine(e.into()))?;
+    let memory = session.shared_memory();
+    for def in subagent_registry.list() {
         if registry.has(&def.name) {
             tracing::warn!(
                 name = %def.name,
@@ -453,106 +469,33 @@ pub(crate) async fn assemble(
         profile_client,
     );
 
-    // SystemPromptHook — seeds the three initial system messages on first run
-    // (now includes skill list in the main system prompt).
-    let system_prompt_hook = SystemPromptHook::new(
-        workspace_root.to_path_buf(),
-        tool_names.clone(),
-        skill_registry.clone(),
-        Arc::new(subagent_registry.clone()),
-    );
-
-    // TodoListHook — maintains the [TODO] System message from the shared
-    // todo state.  Runs before compaction hooks so the message is present
-    // in memory before any summarisation or clearing.
     let todo_list_hook = TodoListHook::new(todo_state.clone());
+    // Changes are confirmed in registration order. Clear eligible outputs
+    // before summarizing. The more volatile todo prompt follows compaction.
+    let hooks: Vec<Box<dyn agent_oxide::engine::AgentHook>> = vec![
+        Box::new(system_prompt_hook),
+        Box::new(observability_hook),
+        Box::new(SkillHook::new(active_skills.clone())),
+        Box::new(plan_mode_hook),
+        Box::new(profile_hook),
+        Box::new(micro_compact),
+        Box::new(macro_compact),
+        Box::new(todo_list_hook),
+        Box::new(approval_hook),
+    ];
 
-    // PersistenceHook — auto-saves conversation after each agent run,
-    // and titles it via the flash model on the first query.  Shares the
-    // caller-provided persistence config so the hook and user save/resume
-    // operations write to the same directory.
-    let persistence_hook = agent_oxide::persistence::PersistenceHook::new(
-        workspace_root.to_path_buf(),
-        persistence_config.clone(),
-        title_client,
-        flash_model.to_string(),
-    );
+    // ── Engine context (via builder) ─────────────────────────
+    let context = EngineContext::from_session(client, session, registry, model)
+        .cancellation(sessions.stop.subscribe())
+        .hooks(hooks)
+        .max_steps(999)
+        .max_retries(3)
+        .streaming(true)
+        .pending_hints(pending_hints.clone())
+        .build()
+        .map_err(BuildError::Engine)?;
 
-    // The integration path persists its seed once before building the engine.
-    // It cannot run hooks that directly rewrite Memory until controlled edits land.
-    let (context, memory) = if let Some(sessions) = sessions {
-        use agent_oxide::AgentHook;
-        system_prompt_hook
-            .on_run_start("initial", "", &memory)
-            .await;
-        let initial = memory
-            .read()
-            .map_err(|_| {
-                BuildError::Engine(agent_oxide::AgentError::Memory(
-                    "initial context poisoned".into(),
-                ))
-            })?
-            .to_context_vec();
-        let session = agent_oxide::persistence::Session::create_with_messages(
-            sessions.store.clone(),
-            initial,
-        )
-        .await
-        .map_err(|error| BuildError::Engine(error.into()))?;
-        let mut context = EngineContext::from_session(client, session, registry, model)
-            .max_steps(999)
-            .max_retries(3)
-            .streaming(true)
-            .cancellation(sessions.stop.subscribe())
-            .pending_hints(pending_hints.clone())
-            .build()
-            .map_err(BuildError::Engine)?;
-        let memory = context.memory.clone();
-        context.hooks.push(Box::new(ObservabilityHook::new(
-            trace_store.clone(),
-            memory.clone(),
-        )));
-        context.hooks.push(Box::new(approval_hook));
-        (context, memory)
-    } else {
-        let hooks: Vec<Box<dyn agent_oxide::engine::AgentHook>> = vec![
-            Box::new(system_prompt_hook), // 0. Seed system prompts on run start
-            Box::new(observability_hook), // 1. Full-chain trace event collection
-            Box::new(persistence_hook),   // 2. Save conversation after each run
-            Box::new(SkillHook::new(active_skills.clone())), // 3. Maintain [SKILL: ...] System messages
-            Box::new(plan_mode_hook), // 4. Plan mode filtering + prompt injection — registered
-            //    after Skill so toggling /plan only invalidates the
-            //    cache prefix past the stable system prompt + skills
-            Box::new(profile_hook), // 5. Maintain [PROFILE] System message + synthesis
-            Box::new(micro_compact), // 6. Tool output clearing — runs BEFORE the macro
-            //    summariser so the compaction input is already
-            //    placeholder-sized, not raw tool dumps (cheaper, cleaner)
-            Box::new(macro_compact), // 7. LLM summarisation — registered before TodoListHook so
-            //    [COMPACT_SUMMARY] sits before [TODO] in the System block:
-            //    the summary only changes when compaction fires (rare),
-            //    while [TODO] changes on every plan update
-            Box::new(todo_list_hook), // 8. Maintain [TODO] System message — the most volatile
-            //    injector; registered last so it lands at the very tail
-            //    of the System block (after [COMPACT_SUMMARY], hugging
-            //    the history), so a plan update only invalidates the
-            //    cache prefix past the history boundary, never the
-            //    compaction summary (see insert_before_history)
-            Box::new(approval_hook), // 9. Security sandbox
-        ];
-
-        // ── Engine context (via builder) ─────────────────────────
-        let ctx = EngineContext::builder(client, memory.clone(), registry, model.to_string())
-            .hooks(hooks)
-            .max_steps(999)
-            .max_retries(3)
-            .streaming(true)
-            .pending_hints(pending_hints.clone())
-            .build()
-            .map_err(BuildError::Engine)?;
-
-        (ctx, memory)
-    };
-    tracing::info!(%model,tools=tool_names.len(),hooks=context.hooks.len(),jsonl=sessions.is_some(),"Coding agent assembled");
+    tracing::info!(%model,tools=tool_names.len(),hooks=context.hooks.len(),"Coding agent assembled");
     let agent = Agent::new(context);
 
     Ok(AgentKit {
@@ -564,7 +507,6 @@ pub(crate) async fn assemble(
         agent_tx,
         response_router,
         pending_hints,
-        persistence_config: persistence_config.clone(),
         todos: todo_state,
         trace_store,
         plan_mode,

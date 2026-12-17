@@ -3,7 +3,6 @@
 
 use std::path::PathBuf;
 
-use agent_oxide::persistence::PersistenceConfig;
 use agent_oxide::sandbox::SandboxConfig;
 
 /// Default main agent model.
@@ -22,11 +21,8 @@ pub struct CoreConfig {
     /// Explicit sandbox policy. `None` → load `<ws>/.loomis/config.toml`
     /// with safe defaults if the file is missing.
     pub sandbox: Option<SandboxConfig>,
-    /// Persistence layout (defaults to the Loomis `.loomis/threads` /
-    /// `.loomis/current` convention).
-    pub persistence: PersistenceConfig,
-    /// Explicit JSONL integration mode. Normal sessions use the legacy snapshot backend.
-    pub jsonl: bool,
+    /// Session directory relative to the workspace, or an absolute path.
+    pub sessions_dir: PathBuf,
 }
 
 impl CoreConfig {
@@ -37,13 +33,7 @@ impl CoreConfig {
             model: DEFAULT_MODEL.into(),
             flash_model: DEFAULT_FLASH_MODEL.into(),
             sandbox: None,
-            jsonl: false,
-            persistence: PersistenceConfig {
-                threads_dir: ".loomis/threads".into(),
-                current_thread_file: ".loomis/current".into(),
-                markdown_title: "Loomis Conversation".into(),
-                ..Default::default()
-            },
+            sessions_dir: ".loomis/threads".into(),
         }
     }
 
@@ -62,14 +52,9 @@ impl CoreConfig {
         self
     }
 
-    /// Enable the opt-in session path under the configured thread directory.
-    pub fn jsonl(mut self, enabled: bool) -> Self {
-        self.jsonl = enabled;
-        self
-    }
-
-    pub fn persistence(mut self, config: PersistenceConfig) -> Self {
-        self.persistence = config;
+    /// Override the directory for UUID-named session files.
+    pub fn sessions_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.sessions_dir = directory.into();
         self
     }
 

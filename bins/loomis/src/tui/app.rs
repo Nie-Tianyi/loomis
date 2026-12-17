@@ -1019,14 +1019,15 @@ mod tests {
 
         let result = submit_via_enter(&mut app);
         assert!(matches!(result, Some(RuntimeCommand::ClearConversation)));
-        // Local messages cleared, replaced with system confirmation
+        // Keep the old display until creation and synchronization succeed.
+        assert!(
+            matches!(app.messages.last(),Some(ChatMessage::User{content,..}) if content=="old")
+        );
+        app.apply_session_notice(loomis_core::SessionNotice::Opened("next".into()));
         assert_eq!(app.messages.len(), 1);
-        match &app.messages[0] {
-            ChatMessage::System { content, .. } => {
-                assert!(content.contains("New conversation"));
-            }
-            other => panic!("expected System, got {other:?}"),
-        }
+        assert!(
+            matches!(&app.messages[0],ChatMessage::System{content,..} if content.contains("next"))
+        );
     }
 
     #[test]
@@ -1269,11 +1270,11 @@ mod tests {
     #[test]
     fn test_slash_completion_enter_only_accepts_command_with_args() {
         let mut app = make_app();
-        type_str(&mut app, "/sa");
+        type_str(&mut app, "/rena");
         let result = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        // `/save <name>` requires an argument — accepted, not submitted.
+        // `/rename <title>` requires an argument — accepted, not submitted.
         assert!(result.is_none());
-        assert_eq!(app.input, "/save ");
+        assert_eq!(app.input, "/rename ");
         assert!(app.slash_completion.is_none());
     }
 
@@ -2023,7 +2024,7 @@ mod tests {
         let result = submit_via_enter(&mut app);
         assert!(result.is_none(), "streaming inject returns no command");
         let pending = app.runtime.ui().pending_hints;
-        let pending = pending.lock().expect("pending hints lock poisoned");
+        let pending = pending.snapshot().unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].content, "hint line 1\nhint line 2");
     }

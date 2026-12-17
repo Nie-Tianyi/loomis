@@ -27,7 +27,7 @@ pub use agent_oxide::engine::{AgentEvent, CallOrigin, InterventionResponse, pani
 pub use agent_oxide::events::RunId;
 pub use agent_oxide::memory::{Memory, PendingHints, SharedMemory};
 pub use agent_oxide::observability::TraceStore;
-pub use agent_oxide::persistence::{PersistenceConfig, ThreadInfo, sanitize_filename};
+
 pub use agent_oxide::provider::{Message, Role};
 pub use agent_oxide::sandbox::SandboxConfig;
 pub use agent_oxide::sandbox::shell_filter::{CommandVerdict, ShellFilter};
@@ -36,10 +36,3 @@ pub use config::{CoreConfig, DEFAULT_FLASH_MODEL, DEFAULT_MODEL};
 pub use hooks::PlanModeState;
 pub use runtime::{ApproveOutcome, Runtime, RuntimeCommand, SessionNotice, UiState};
 pub use tools::{TODO_MARKER, TodoItem};
-
-/// Whether `name` is a valid thread name — non-empty and unchanged by
-/// sanitisation (no control characters, DOS-reserved names, or
-/// `/\:*?"<>|`).
-pub fn is_valid_thread_name(name: &str) -> bool {
-    !name.is_empty() && name == sanitize_filename(name)
-}

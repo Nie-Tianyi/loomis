@@ -15,15 +15,12 @@
 //! - `coding_conventions`, `preferences`, `avoidances`,
 //!   `expertise_signals`, `verbosity`
 //!
-//! The `[PROFILE]` System message is injected in [`on_llm_start`] using
-//! the same remove-then-reinsert pattern as [`SkillHook`] and
-//! [`TodoListHook`](crate::hooks::TodoListHook).  This ensures exactly
-//! one `[PROFILE]` message exists at all times, placed at index 0 so
-//! the model sees it before any other instruction.
+//! The hook proposes a versioned edit before each request. Unchanged
+//! profile text retains its position and identity across session restores.
 //!
 //! # Synthesis
 //!
-//! Every [`SYNTHESIS_INTERVAL`] sessions, the hook collects the most
+//! Every `SYNTHESIS_INTERVAL` sessions, the hook collects the most
 //! recent user/assistant messages from conversation memory, sends them
 //! to the flash model with a structured prompt, and merges the parsed
 //! results into the profile. The engine awaits synthesis before Done.
@@ -36,7 +33,6 @@ use agent_oxide::engine::{AgentHook, RunOutcome};
 use agent_oxide::memory::SharedMemory;
 use agent_oxide::provider::{CompletionRequest, FinishReason, LLMClient, Message, Role, ToolCall};
 
-use crate::hooks::insert_before_history;
 use crate::profile::{
     PROFILE_MARKER, ProfileStore, Verbosity, build_profile_system_message, has_cjk, truncate,
 };
@@ -110,7 +106,7 @@ impl<C: LLMClient> AgentHook for ProfileHook<C> {
     /// Persist the updated profile and optionally trigger synthesis.
     ///
     /// Synthesis fires when `total_sessions - last_synthesis_session`
-    /// reaches [`SYNTHESIS_INTERVAL`].
+    /// reaches `SYNTHESIS_INTERVAL`.
     async fn on_run_finish(&self, _session_id: &str, _outcome: &RunOutcome, memory: &SharedMemory) {
         let needs_synthesis = {
             let mut store = self.store.write().expect("profile store lock poisoned");
@@ -178,29 +174,21 @@ impl<C: LLMClient> AgentHook for ProfileHook<C> {
 
     /// Refresh the `[PROFILE]` System message.
     ///
-    /// Fires before every LLM call — removes any stale `[PROFILE]`
-    /// message and inserts a fresh one at the tail of the System block.
-    /// This runs after all tool results from the previous step are
-    /// committed to memory, so inserting a System message here does not
-    /// violate the API ordering constraint (assistant tool_calls message
-    /// must be followed by tool result messages).
-    ///
-    /// Never inserts at index 0: a front-of-request insert would make the
-    /// whole prompt-cache prefix dependent on this message's bytes.
-    async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
-        let profile_msg = {
-            let store = self.store.read().expect("profile store lock poisoned");
-            build_profile_system_message(&store.profile)
-        };
-
-        let mut mem = memory.write().expect("memory lock poisoned");
-
-        // Remove any existing [PROFILE] message — idempotent.
-        mem.messages
-            .retain(|m| !(m.role == Role::System && m.content.starts_with(PROFILE_MARKER)));
-
-        // Insert the fresh [PROFILE] before the conversation history.
-        insert_before_history(&mut mem.messages, Message::new(Role::System, profile_msg));
+    /// Refresh the profile after all previous tool results are confirmed.
+    /// A new block follows the static prompt to preserve the cache prefix.
+    async fn context_patch(
+        &self,
+        mem: &agent_oxide::Memory,
+    ) -> Result<Option<agent_oxide::memory::ContextPatch>, agent_oxide::AgentError> {
+        let store = self
+            .store
+            .read()
+            .map_err(|_| agent_oxide::AgentError::Memory("profile lock poisoned".into()))?;
+        Ok(mem.system_patch(
+            "profile",
+            PROFILE_MARKER,
+            vec![build_profile_system_message(&store.profile)],
+        )?)
     }
 }
 
@@ -227,7 +215,7 @@ impl<C: LLMClient> ProfileHook<C> {
             let profile_json = serde_json::to_string_pretty(&store.profile).unwrap_or_default();
 
             let recent: Vec<String> = mem
-                .messages
+                .messages()
                 .iter()
                 .rev()
                 .filter(|m| matches!(m.role, Role::User | Role::Assistant))
@@ -476,7 +464,7 @@ mod tests {
     }
 
     fn make_memory() -> SharedMemory {
-        Arc::new(RwLock::new(Memory::new()))
+        SharedMemory::default()
     }
 
     /// A dummy ToolCall for tests that only need the name.
@@ -498,19 +486,19 @@ mod tests {
     async fn test_injects_profile_message() {
         let tmp = tempfile::tempdir().unwrap();
         let hook = make_hook(&tmp);
-        let memory = make_memory();
+        let mut memory = Memory::new();
 
-        hook.on_llm_start("test", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
 
-        let mem = memory.read().unwrap();
+        let mem = &memory;
         let profile_msg = mem
-            .messages
+            .messages()
             .iter()
             .find(|m| m.role == Role::System && m.content.starts_with(PROFILE_MARKER));
 
         assert!(
             profile_msg.is_some(),
-            "expected [PROFILE] System message after on_llm_start"
+            "expected [PROFILE] System message after context_patch"
         );
         let content = &profile_msg.unwrap().content;
         assert!(
@@ -524,23 +512,23 @@ mod tests {
     async fn test_removes_old_profile_message_on_refresh() {
         let tmp = tempfile::tempdir().unwrap();
         let hook = make_hook(&tmp);
-        let memory = make_memory();
+        let mut memory = Memory::new();
 
         // Pre-seed with a stale [PROFILE] message.
         {
-            let mut mem = memory.write().unwrap();
-            mem.messages.insert(
-                0,
-                Message::new(Role::System, "[PROFILE]\n- Sessions: 1\n- Language: en-US"),
-            );
+            let mem = &mut memory;
+            mem.push(Message::new(
+                Role::System,
+                "[PROFILE]\n- Sessions: 1\n- Language: en-US",
+            ));
         }
 
         // Run the hook — should replace, not duplicate.
-        hook.on_llm_start("test", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
 
-        let mem = memory.read().unwrap();
+        let mem = &memory;
         let count = mem
-            .messages
+            .messages()
             .iter()
             .filter(|m| m.role == Role::System && m.content.starts_with(PROFILE_MARKER))
             .count();
@@ -554,20 +542,19 @@ mod tests {
     async fn test_preserves_non_profile_system_messages() {
         let tmp = tempfile::tempdir().unwrap();
         let hook = make_hook(&tmp);
-        let memory = make_memory();
+        let mut memory = Memory::new();
 
         // Pre-seed with a regular System message.
         {
-            let mut mem = memory.write().unwrap();
-            mem.messages
-                .insert(0, Message::new(Role::System, "Regular system prompt"));
+            let mem = &mut memory;
+            mem.push(Message::new(Role::System, "Regular system prompt"));
         }
 
-        hook.on_llm_start("test", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
 
-        let mem = memory.read().unwrap();
+        let mem = &memory;
         assert!(
-            mem.messages
+            mem.messages()
                 .iter()
                 .any(|m| m.role == Role::System && m.content == "Regular system prompt"),
             "non-profile System messages should survive"
@@ -733,11 +720,7 @@ mod tests {
             "mock".into(),
             SynthesisClient(Default::default()),
         );
-        let memory = make_memory();
-        memory
-            .write()
-            .unwrap()
-            .push(Message::new(Role::User, "hello"));
+        let memory = SharedMemory::from(Memory::from(vec![Message::new(Role::User, "hello")]));
         let outcome = RunOutcome::Success {
             answer: "done".into(),
         };
@@ -751,7 +734,7 @@ mod tests {
         {
             let mut pending = std::pin::pin!(hook.on_run_finish("s", &outcome, &memory));
             assert!(futures_util::poll!(&mut pending).is_pending());
-            assert!(memory.try_write().is_ok());
+            assert!(memory.read().is_ok());
             assert!(hook.store.try_write().is_ok());
         }
         assert_eq!(hook.store.read().unwrap().profile.last_synthesis_session, 0);

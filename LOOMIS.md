@@ -3,18 +3,20 @@
 This file provides guidance to the Loomis agent when working with code
 in this repository.
 
-## Opt-in JSONL integration
+## JSONL sessions
 
-Await `Runtime::build` and call `shutdown_and_wait` after terminal cleanup.
-The default still uses the snapshot driver described below. With
-`LOOMIS_JSONL=1` or `CoreConfig::jsonl(true)`, `runtime/sessions.rs` owns
-the session and writer. The TUI sends commands and polls `SessionNotice`.
-Use UUIDs from the picker for resume. Save confirms a barrier or a rename.
-Drain runs and approvals before switching. Keep direct context edits,
-compression, profile injection, skills, plan mode, subagents, direct user
-shell and the snapshot hook disabled on this experimental path.
-Use the local Cargo patch for the sibling agent_oxide checkout and verify
-it with `cargo tree -i agent_oxide` before testing.
+Await `Runtime::build` and `shutdown_and_wait` after terminal cleanup.
+The driver in `runtime/sessions.rs` owns one exclusive writer under
+`.loomis/threads/<uuid>.jsonl`. The TUI polls `SessionNotice` for confirmed
+save, skill, list and switch outcomes. `/save` waits for prior writes.
+`/rename` changes metadata. `/clear` retires the active context while keeping
+history. `/new` creates a separate session. `/resume` accepts a UUID.
+
+Use read-only snapshots and `AgentHook::context_patch` for dynamic prompts.
+Rebuild skill, todo and plan state from the selected context. Queue direct
+tools until the current group is complete, and drain approvals, tool work
+and terminal commits before a switch. Never write legacy snapshot files.
+Check the sibling Cargo patch with `cargo tree -i agent_oxide` before testing.
 
 ## Build & Test
 
@@ -51,7 +53,7 @@ with `members = ["crates/*", "bins/*"]`, two layers:
   hooks, sandbox wiring, persistence, and the `Runtime` driver. Frontends
   (TUI today, WebUI/GUI later) interact with it only through the `Runtime`
   façade — `RuntimeCommand`s into a driver task, `AgentEvent`s out, and sync
-  façade methods (`save_thread`, `load_skill`, `approve_plan`, …). The
+  façade methods (`classify_shell`, `approve_plan`, …). The
   framework is the **`agent_oxide`** crate from crates.io — a single
   umbrella crate (`agent_oxide = "0.9.0"` in `crates/loomis-core/Cargo.toml`)
   whose source lives in the sibling `agent_oxide/` repo.
@@ -152,7 +154,7 @@ Callbacks (all receive `session_id: &str`):
 - `on_tool_rejected(&str, tool_call: &ToolCall, error: &str)`
 
 The engine awaits `on_run_start`, `on_llm_start` and `on_run_finish` in registration order.
-The other seven callbacks are synchronous. Release lock guards before awaiting I/O. The agent loop runs in a dedicated tokio task (the
+The async `context_patch` callback follows each model-start notification. The other eight callbacks are synchronous. Release lock guards before awaiting I/O. The agent loop runs in a dedicated tokio task (the
 `loomis_core` driver), separate from the TUI thread.
 
 ### `AgentEvent` stream
@@ -186,10 +188,10 @@ user `!command` invocations.
 
 ### Two-tier compaction (compact module)
 
-1. **MicroCompact** — `on_llm_start()` clears old tool outputs from
+1. **MicroCompact** — `context_patch` replaces old tool outputs from
    high-volume tools (`read`, `shell`, `grep`, `glob`, `edit`, `write`, `ls`)
    in-place, keeping the most recent N intact (default 15).
-2. **MacroCompact** — `on_llm_start()` checks `prompt_tokens` from the last
+2. **MacroCompact** — `context_patch` checks `prompt_tokens` from the last
    `Usage` against a token threshold (default 1,000,000 tokens); when over,
    snapshots old non-System messages (keeping last N), calls a compact model
    for summarisation using `.await`, inserts summary as System message.
@@ -215,7 +217,7 @@ TUI. `TraceStore` is a thread-safe ring buffer (4096 entries) with lock-free
 `.loomis/logs/loomis.log` (daily rolling).
 
 ### Plan Mode (read-only research & planning)
-Toggled via `/plan`. `PlanModeHook` runs at position 5 (after `SkillHook`) —
+Toggled via `/plan`. `PlanModeHook` runs at position 4 (after `SkillHook`) —
 `before_tool_call` blocks write/edit/shell (except `.loomis/plan.md`).
 Allowed tools: `read`,
 `ls`, `glob`, `grep`, `calculator`, `ask_user_question`, `todo`, read-only
@@ -286,7 +288,6 @@ conservative — only non-empty synthesis fields overwrite existing values.
 `SystemPromptHook` (seed prompts with tool list + skill list + subagent list + env context + project rules),
 `PlanModeHook` (tool restriction),
 `ObservabilityHook` (trace collection),
-`PersistenceHook` (auto-save),
 `TodoListHook` (sync todo state),
 `ProfileHook` (build + inject `[PROFILE]` System message),
 `SandboxHook` (security) +
@@ -294,7 +295,7 @@ framework hooks: `SkillHook` (skills, syncs active skills to `[SKILL]`
 System messages), `MicroCompactHook` + `MacroCompactHook<C>` (compact
 module), `ObservabilityHook` (observability).
 Registration order in loomis-core's assembly: system_prompt → observability →
-persistence → skill → plan_mode → profile → micro_compact → macro_compact →
+skill → plan_mode → profile → micro_compact → macro_compact →
 todo_list → sandbox.
 
 ### TUI module (`bins/loomis/src/tui/`)
@@ -310,10 +311,9 @@ cmd_tx ──────── RuntimeCommand ───→ cmd_rx
 agent_rx ←────── AgentEvent ─────── agent_tx
 ```
 
-**Slash commands**: `/exit`, `/new`, `/plan`, `/approve`, `/save <name>`,
-`/resume [name]`, `/threads`, `/stats`, `/tools`, `/help`, `/skill <name>`,
-`/init` — each delegates to the `Runtime` façade (`save_thread`,
-`resume_thread`, `load_skill`, `approve_plan`, …).
+**Slash commands**: `/exit`, `/new`, `/plan`, `/approve`, `/clear`, `/save [title]`, `/rename <title>`,
+`/resume [UUID]`, `/threads`, `/stats`, `/tools`, `/help`, `/skill <name>`,
+`/init`. Session operations go through the Runtime command channel.
 
 **Bang prefix**: `!command` — sends `RuntimeCommand::RunShell`; the driver
 runs the shell and shares output with the agent via

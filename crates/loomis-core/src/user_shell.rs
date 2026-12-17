@@ -21,10 +21,17 @@ use crate::shell_util::format_output;
 ///
 /// The command must already have passed `ShellFilter::classify` — this
 /// function is deliberately policy-free, like `ShellRunner::run` itself.
-pub fn execute_shell_command(runner: &ShellRunner, command: &str) -> String {
+pub fn execute_shell_command(runner: &ShellRunner, command: &str) -> Result<String, String> {
     match runner.run(command, Some(30)) {
-        Ok(result) => format_output(&result, "\n"), // flat stderr — no [stderr] marker
-        Err(e) => e.to_string(),
+        Ok(result) => {
+            let output = format_output(&result, "\n");
+            if !result.timed_out && result.exit_code == Some(0) {
+                Ok(output)
+            } else {
+                Err(output)
+            }
+        }
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -52,7 +59,8 @@ mod tests {
         #[cfg(not(target_os = "windows"))]
         let cmd = "echo hello";
 
-        let output = execute_shell_command(&make_runner(&workspace_root()), cmd);
+        let output = execute_shell_command(&make_runner(&workspace_root()), cmd)
+            .unwrap_or_else(|error| error);
         assert!(output.contains("hello"), "got: {output}");
     }
 
@@ -63,7 +71,8 @@ mod tests {
         #[cfg(not(target_os = "windows"))]
         let cmd = "true";
 
-        let output = execute_shell_command(&make_runner(&workspace_root()), cmd);
+        let output = execute_shell_command(&make_runner(&workspace_root()), cmd)
+            .unwrap_or_else(|error| error);
         assert!(
             output.contains("no output") || output.is_empty(),
             "got: {output}"
@@ -77,7 +86,8 @@ mod tests {
         #[cfg(not(target_os = "windows"))]
         let cmd = "echo error text >&2";
 
-        let output = execute_shell_command(&make_runner(&workspace_root()), cmd);
+        let output = execute_shell_command(&make_runner(&workspace_root()), cmd)
+            .unwrap_or_else(|error| error);
         assert!(output.contains("error text"), "got: {output}");
     }
 
@@ -88,7 +98,8 @@ mod tests {
         #[cfg(not(target_os = "windows"))]
         let cmd = "exit 42";
 
-        let output = execute_shell_command(&make_runner(&workspace_root()), cmd);
+        let output = execute_shell_command(&make_runner(&workspace_root()), cmd)
+            .unwrap_or_else(|error| error);
         assert!(
             output.contains("exit code") || output.contains("42"),
             "got: {output}"
@@ -102,7 +113,8 @@ mod tests {
         #[cfg(not(target_os = "windows"))]
         let cmd = "echo boom >&2; exit 3";
 
-        let output = execute_shell_command(&make_runner(&workspace_root()), cmd);
+        let output = execute_shell_command(&make_runner(&workspace_root()), cmd)
+            .unwrap_or_else(|error| error);
         let marker = output
             .find("[FAILED — exit code: 3]")
             .expect("FAILED marker");
@@ -118,7 +130,8 @@ mod tests {
         let output = execute_shell_command(
             &make_runner(&workspace_root()),
             "nonexistent_command_xyz_123",
-        );
+        )
+        .unwrap_or_else(|error| error);
         // Should not panic; output may contain an error or exit code.
         assert!(!output.is_empty(), "should produce some output");
     }
@@ -131,7 +144,8 @@ mod tests {
         #[cfg(not(target_os = "windows"))]
         let cmd = "printf 'x%.0s' $(seq 1 200000)";
 
-        let output = execute_shell_command(&make_runner(&workspace_root()), cmd);
+        let output = execute_shell_command(&make_runner(&workspace_root()), cmd)
+            .unwrap_or_else(|error| error);
         // The output should be truncated (bounded capture marks it too).
         assert!(
             output.contains("truncated") || output.len() <= MAX_OUTPUT_BYTES + 100,

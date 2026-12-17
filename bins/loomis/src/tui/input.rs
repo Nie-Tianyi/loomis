@@ -13,8 +13,7 @@ use super::keyboard::{
     is_copy_shortcut, is_paste_shortcut, paste_shortcut_label,
 };
 use super::messages::{
-    AssistantStatus, ChatMessage, SLASH_COMMANDS, SlashCompletionState, is_valid_thread_name,
-    truncate_for_display,
+    AssistantStatus, ChatMessage, SLASH_COMMANDS, SlashCompletionState, truncate_for_display,
 };
 use super::paste::normalize_newlines;
 
@@ -264,10 +263,6 @@ impl App {
                     self.auto_scroll = true;
                     return cmd;
                 }
-
-                // Conversation titling is owned by PersistenceHook —
-                // it generates an LLM title from this first query on
-                // on_run_start.
 
                 self.messages.push(ChatMessage::User {
                     content: expanded_input.clone(),
@@ -705,7 +700,7 @@ impl App {
                 None
             }
             KeyCode::Enter => {
-                // Commands with required arguments (`/save <name>`) are
+                // Commands with required arguments (`/rename <title>`) are
                 // accepted but not submitted — the user still has to type
                 // the argument (Nielsen #5: error prevention).
                 let needs_args = self
@@ -766,51 +761,14 @@ impl App {
         };
 
         // ── Argument-taking commands ──
-        if self.runtime.uses_jsonl() {
-            match cmd {
-                "/save" => {
-                    return Some(Some(RuntimeCommand::SaveSession(
-                        (!rest.is_empty()).then(|| rest.to_string()),
-                    )));
-                }
-                "/new" => return Some(Some(RuntimeCommand::ClearConversation)),
-                "/plan" | "/approve" | "/skill" => {
-                    self.messages.push(ChatMessage::Error {
-                        content: "Dynamic context commands are disabled in JSONL integration mode."
-                            .into(),
-                        timestamp: ChatMessage::now_timestamp(),
-                    });
-                    return Some(None);
-                }
-                _ => {}
-            }
+        if cmd == "/rename" {
+            return Some(Some(RuntimeCommand::SaveSession(Some(rest.to_owned()))));
         }
         if cmd == "/save" {
-            let name = rest;
-            if name.is_empty() || !is_valid_thread_name(name) {
-                self.messages.push(ChatMessage::System {
-                    content: "Usage: /save <name>  —  name must not contain control characters or any of: / \\ : * ? \" < > |".into(),
-                    timestamp: ChatMessage::now_timestamp(),
-                });
-                return Some(None);
-            }
-            match self.runtime.save_thread(name) {
-                Ok(()) => {
-                    self.messages.push(ChatMessage::System {
-                        content: format!("Saved conversation as \"{name}\"."),
-                        timestamp: ChatMessage::now_timestamp(),
-                    });
-                }
-                Err(e) => {
-                    self.messages.push(ChatMessage::Error {
-                        content: e, // already "Failed to save: …"
-                        timestamp: ChatMessage::now_timestamp(),
-                    });
-                }
-            }
-            return Some(None);
+            return Some(Some(RuntimeCommand::SaveSession(
+                (!rest.is_empty()).then(|| rest.to_string()),
+            )));
         }
-
         if cmd == "/resume" {
             if rest.is_empty() {
                 self.open_thread_picker();
@@ -836,24 +794,7 @@ impl App {
                 return Some(None);
             }
 
-            // Activation (ActiveSkills write + memory injection) happens in
-            // the runtime — the TUI only reports the outcome.
-            match self.runtime.load_skill(name) {
-                Ok(description) => {
-                    self.messages.push(ChatMessage::System {
-                        content: format!("Loaded skill \"{name}\" — {description}"),
-                        timestamp: ChatMessage::now_timestamp(),
-                    });
-                }
-                Err(e) => {
-                    let available = self.skill_registry.names().join(", ");
-                    self.messages.push(ChatMessage::Error {
-                        content: format!("{e}. Available: [{available}]"),
-                        timestamp: ChatMessage::now_timestamp(),
-                    });
-                }
-            }
-            return Some(None);
+            return Some(Some(RuntimeCommand::LoadSkill(name.into())));
         }
 
         // ── Commands that take no arguments (or ignore them) ──
@@ -863,25 +804,8 @@ impl App {
                 Some(Some(RuntimeCommand::Shutdown))
             }
 
-            "/new" => {
-                // Save current conversation before starting fresh.
-                if let Some(ref title) = self.conversation_title {
-                    let _ = self.runtime.save_thread(title);
-                }
-                self.conversation_title = None;
-                // The driver's ClearConversation handler resets the
-                // current-thread marker for the gap between /new and the
-                // first message of the new conversation.
-
-                self.pending_output = None;
-                self.messages.clear();
-                self.messages.push(ChatMessage::System {
-                    content: "New conversation started (system prompt preserved).".into(),
-                    timestamp: ChatMessage::now_timestamp(),
-                });
-                Some(Some(RuntimeCommand::ClearConversation))
-            }
-
+            "/clear" => Some(Some(RuntimeCommand::ClearContext)),
+            "/new" => Some(Some(RuntimeCommand::ClearConversation)),
             "/plan" => {
                 // "/plan <text>" means "enter plan mode and make this plan" —
                 // the text is forwarded to the agent; a bare "/plan" keeps
@@ -918,9 +842,6 @@ impl App {
                 if rest.is_empty() {
                     Some(None)
                 } else {
-                    // Conversation titling is owned by PersistenceHook —
-                    // it generates an LLM title from this first query on
-                    // on_run_start.
                     // Show the user's message in the chat — without this it
                     // reaches the agent but never appears on screen.
                     self.messages.push(ChatMessage::User {
@@ -1035,13 +956,15 @@ impl App {
                     "Commands:",
                     "  /exit          — quit",
                     "  /new           — start a new conversation",
+                    "  /clear         — clear context, retaining session history",
+                    "  /rename <title> — change the display title",
                     "  /init [text]   — initialize or update project rules (LOOMIS.md);",
                     "                    text = extra instruction for the init agent",
                     "  /plan [text]   — toggle plan mode (read-only research & planning);",
                     "                    with text, enter plan mode and make the plan",
                     "  /approve       — approve plan and exit plan mode",
-                    "  /save <name>   — save conversation as a named thread",
-                    "  /resume [name] — restore a thread (no name = picker)",
+                    "  /save [title]   — confirm writes and optionally rename",
+                    "  /resume [UUID] — restore by UUID or open the picker",
                     "  /threads       — open thread picker",
                     "  /stats         — memory statistics",
                     "  /tools         — list registered tools",
@@ -1093,7 +1016,7 @@ impl App {
                 None
             }
             KeyCode::Enter => {
-                let name = picker.threads[picker.selected].key().to_owned();
+                let name = picker.threads[picker.selected].id.clone();
                 self.thread_picker = None;
                 self.do_resume(&name)
             }
@@ -1115,64 +1038,14 @@ impl App {
 
     /// Loads a named thread and replaces the current conversation.
     ///
-    /// Shared by the picker (`Enter`) and the `/resume <name>` slash command.
-    fn do_resume(&mut self, name: &str) -> Option<RuntimeCommand> {
-        if self.runtime.uses_jsonl() {
-            return Some(RuntimeCommand::OpenSession(name.into()));
-        }
-        // The memory overwrite + current-thread marker happen in the
-        // runtime; the TUI rebuilds its display from the loaded memory.
-        match self.runtime.resume_thread(name) {
-            Ok(()) => {
-                self.conversation_title = Some(name.to_string());
-                self.rebuild_messages_from_memory();
-                self.messages.insert(
-                    0,
-                    ChatMessage::System {
-                        content: format!("Resumed conversation \"{name}\"."),
-                        timestamp: ChatMessage::now_timestamp(),
-                    },
-                );
-            }
-            Err(e) => {
-                self.messages.push(ChatMessage::Error {
-                    content: e, // already "Failed to resume "…": …"
-                    timestamp: ChatMessage::now_timestamp(),
-                });
-            }
-        }
-        None
+    /// Shared by the picker (`Enter`) and the `/resume <UUID>` slash command.
+    fn do_resume(&mut self, id: &str) -> Option<RuntimeCommand> {
+        Some(RuntimeCommand::OpenSession(id.into()))
     }
 
-    /// Opens the thread picker overlay with all saved conversations.
+    /// Ask the session driver for UUIDs and display titles.
     fn open_thread_picker(&mut self) {
-        if self.runtime.uses_jsonl() {
-            self.runtime.send(RuntimeCommand::ListSessions);
-            return;
-        }
-        match self.runtime.list_threads() {
-            Ok(threads) if !threads.is_empty() => {
-                self.thread_picker = Some(super::messages::ThreadPicker {
-                    threads: threads
-                        .into_iter()
-                        .map(super::messages::ThreadRow::Snapshot)
-                        .collect(),
-                    selected: 0,
-                });
-            }
-            Ok(_) => {
-                self.messages.push(ChatMessage::System {
-                    content: "No saved conversations. Use /save <name> to save one.".into(),
-                    timestamp: ChatMessage::now_timestamp(),
-                });
-            }
-            Err(e) => {
-                self.messages.push(ChatMessage::Error {
-                    content: e, // already "Error listing threads: …"
-                    timestamp: ChatMessage::now_timestamp(),
-                });
-            }
-        }
+        self.runtime.send(RuntimeCommand::ListSessions);
     }
 
     /// Apply only confirmed asynchronous session operations to the UI.
@@ -1201,6 +1074,10 @@ impl App {
                     },
                 );
             }
+            SessionNotice::SkillLoaded(name) => self.messages.push(ChatMessage::System {
+                content: format!("Loaded skill {name}."),
+                timestamp,
+            }),
             SessionNotice::Saved(id) => self.messages.push(ChatMessage::System {
                 content: format!("Session {id} saved."),
                 timestamp,
@@ -1218,7 +1095,7 @@ impl App {
                     self.thread_picker = Some(super::messages::ThreadPicker {
                         threads: rows
                             .into_iter()
-                            .map(|(id, title)| super::messages::ThreadRow::Session(id, title))
+                            .map(|(id, title)| super::messages::ThreadRow { id, title })
                             .collect(),
                         selected: 0,
                     })

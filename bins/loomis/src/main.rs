@@ -104,8 +104,7 @@ async fn main() {
     let runtime = match Runtime::build(
         CoreConfig::new(&api_key, &cwd)
             .model(&model)
-            .flash_model(&flash_model)
-            .jsonl(std::env::var("LOOMIS_JSONL").as_deref() == Ok("1")),
+            .flash_model(&flash_model),
     )
     .await
     {

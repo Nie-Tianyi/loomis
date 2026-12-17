@@ -1,28 +1,21 @@
 //! Hook that maintains a `[TODO]` System message in memory.
 //!
-//! Fires in [`on_llm_start`](agent_oxide::engine::AgentHook::on_llm_start), which runs
+//! Fires in [`context_patch`](agent_oxide::engine::AgentHook::context_patch), which runs
 //! **after** all tool results have been written to memory.  This avoids the
 //! API message-ordering constraint: an assistant message with `tool_calls`
 //! must be immediately followed by tool-result messages — a System message
 //! injected during tool execution would break that ordering.
 //!
-//! The hook reads the shared [`TodoItem`](crate::tools::TodoItem) list and
-//! ensures exactly one `[TODO]` System message exists in memory, updating
-//! it in-place when the list changes so the LLM always sees its current plan.
-//!
-//! The message is inserted **after** the static System-message block (never
-//! at index 0) via [`insert_before_history`]: the todo list is the most
-//! volatile injected content, so it must sit at the tail of the stable
-//! prefix — a byte change there otherwise invalidates the provider's
-//! prompt-cache prefix (system prompt included) on every plan update.
+//! A nonempty list produces one System block. Clearing the list retires
+//! the block. Unchanged lists keep their position and revision.
 
 use std::sync::{Arc, RwLock};
 
 use agent_oxide::engine::AgentHook;
-use agent_oxide::memory::SharedMemory;
+
+#[cfg(test)]
 use agent_oxide::provider::{Message, Role};
 
-use crate::hooks::insert_before_history;
 use crate::tools::{TODO_MARKER, TodoItem};
 
 // ── TodoListHook ─────────────────────────────────────────────────────────────
@@ -34,7 +27,7 @@ use crate::tools::{TODO_MARKER, TodoItem};
 /// message content from the current state, so it's safe across `/new`,
 /// thread resume, and compaction.
 pub struct TodoListHook {
-    /// Shared todo list — read every `on_llm_start`.
+    /// Shared todo list — read every `context_patch`.
     state: Arc<RwLock<Vec<TodoItem>>>,
 }
 
@@ -52,41 +45,21 @@ impl AgentHook for TodoListHook {
     /// the next LLM call — all tool results from the previous step are
     /// already committed to memory, so inserting a System message here does
     /// not violate any API ordering constraint.
-    async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
-        let state = match self.state.read() {
-            Ok(s) => s,
-            Err(_) => return, // lock poisoned — skip this cycle
-        };
-
-        let content = if state.is_empty() {
-            // Remove the [TODO] message entirely when the list is empty.
-            None
-        } else {
-            let json = match serde_json::to_string(&*state) {
-                Ok(j) => j,
-                Err(_) => return,
-            };
-            Some(format!("{TODO_MARKER} {json}"))
-        };
-
-        let mut mem = match memory.write() {
-            Ok(m) => m,
-            Err(_) => return,
-        };
-
-        // Find and remove any existing [TODO] System message(s), then
-        // insert a single one at the tail of the System block if the list
-        // is non-empty.  Never insert at index 0: the todo list changes on
-        // every plan update, and a change at the front of the request
-        // invalidates the whole prompt-cache prefix.
-        mem.messages
-            .retain(|m| !(m.role == Role::System && m.content.starts_with(TODO_MARKER)));
-
-        let item_count = state.len();
-        if let Some(c) = content {
-            insert_before_history(&mut mem.messages, Message::new(Role::System, c));
+    async fn context_patch(
+        &self,
+        mem: &agent_oxide::Memory,
+    ) -> Result<Option<agent_oxide::memory::ContextPatch>, agent_oxide::AgentError> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| agent_oxide::AgentError::Memory("todo lock poisoned".into()))?;
+        let mut contents = Vec::new();
+        if !state.is_empty() {
+            let json = serde_json::to_string(&*state)
+                .map_err(|e| agent_oxide::AgentError::Memory(e.to_string()))?;
+            contents.push(format!("{TODO_MARKER} {json}"));
         }
-        tracing::debug!(items = item_count, "Synced [TODO] system message",);
+        Ok(mem.system_patch("todo", TODO_MARKER, contents)?)
     }
 }
 
@@ -101,10 +74,6 @@ mod tests {
         Arc::new(RwLock::new(items))
     }
 
-    fn make_memory() -> SharedMemory {
-        Arc::new(RwLock::new(Memory::new()))
-    }
-
     fn make_item(seq: u32, status: &str) -> TodoItem {
         TodoItem {
             content: format!("Task {seq}"),
@@ -116,14 +85,14 @@ mod tests {
     #[tokio::test]
     async fn test_inserts_todo_system_message_when_list_non_empty() {
         let state = make_state(vec![make_item(1, "pending"), make_item(2, "in_progress")]);
-        let memory = make_memory();
+        let mut memory = Memory::new();
         let hook = TodoListHook::new(state);
 
-        hook.on_llm_start("test", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
 
-        let mem = memory.read().unwrap();
+        let mem = &memory;
         let todo_msg = mem
-            .messages
+            .messages()
             .iter()
             .find(|m| m.role == Role::System && m.content.starts_with(TODO_MARKER));
         assert!(todo_msg.is_some(), "expected [TODO] System message");
@@ -135,11 +104,11 @@ mod tests {
     #[tokio::test]
     async fn test_removes_todo_system_message_when_list_empty() {
         let state = make_state(vec![]);
-        let memory = make_memory();
+        let mut memory = Memory::new();
 
         // Pre-seed memory with a [TODO] message
         {
-            let mut mem = memory.write().unwrap();
+            let mem = &mut memory;
             mem.push(Message::new(
                 Role::System,
                 format!("{TODO_MARKER} [{{\"content\":\"old\"}}]"),
@@ -147,11 +116,11 @@ mod tests {
         }
 
         let hook = TodoListHook::new(state);
-        hook.on_llm_start("test", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
 
-        let mem = memory.read().unwrap();
+        let mem = &memory;
         let todo_count = mem
-            .messages
+            .messages()
             .iter()
             .filter(|m| m.role == Role::System && m.content.starts_with(TODO_MARKER))
             .count();
@@ -164,11 +133,11 @@ mod tests {
     #[tokio::test]
     async fn test_replaces_existing_todo_message() {
         let state = make_state(vec![make_item(1, "completed")]);
-        let memory = make_memory();
+        let mut memory = Memory::new();
 
         // Pre-seed with an old [TODO] message
         {
-            let mut mem = memory.write().unwrap();
+            let mem = &mut memory;
             mem.push(Message::new(
                 Role::System,
                 format!("{TODO_MARKER} [{{\"content\":\"old task\"}}]"),
@@ -176,11 +145,11 @@ mod tests {
         }
 
         let hook = TodoListHook::new(state);
-        hook.on_llm_start("test", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
 
-        let mem = memory.read().unwrap();
+        let mem = &memory;
         let todo_count = mem
-            .messages
+            .messages()
             .iter()
             .filter(|m| m.role == Role::System && m.content.starts_with(TODO_MARKER))
             .count();
@@ -190,7 +159,7 @@ mod tests {
         );
 
         let todo_msg = mem
-            .messages
+            .messages()
             .iter()
             .find(|m| m.role == Role::System && m.content.starts_with(TODO_MARKER))
             .unwrap();
@@ -209,21 +178,21 @@ mod tests {
     #[tokio::test]
     async fn test_inserts_todo_after_system_block_not_at_front() {
         let state = make_state(vec![make_item(1, "pending")]);
-        let memory = make_memory();
+        let mut memory = Memory::new();
 
         // Seed a static system prompt + one user message, like a real run.
         {
-            let mut mem = memory.write().unwrap();
+            let mem = &mut memory;
             mem.push(Message::new(Role::System, "You are a helpful assistant."));
             mem.push(Message::new(Role::User, "hello"));
         }
 
         let hook = TodoListHook::new(state);
-        hook.on_llm_start("test", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
 
-        let mem = memory.read().unwrap();
+        let mem = &memory;
         let todo_idx = mem
-            .messages
+            .messages()
             .iter()
             .position(|m| m.content.starts_with(TODO_MARKER))
             .expect("[TODO] message should exist");
@@ -232,13 +201,13 @@ mod tests {
             "[TODO] must not sit at the front of the request"
         );
         assert!(
-            mem.messages[..todo_idx]
+            mem.messages()[..todo_idx]
                 .iter()
                 .all(|m| m.role == Role::System),
             "messages before [TODO] should all be System (stable cache prefix)"
         );
         let first_user = mem
-            .messages
+            .messages()
             .iter()
             .position(|m| m.role == Role::User)
             .expect("seeded user message should exist");
@@ -251,20 +220,20 @@ mod tests {
     #[tokio::test]
     async fn test_does_not_affect_other_system_messages() {
         let state = make_state(vec![make_item(1, "pending")]);
-        let memory = make_memory();
+        let mut memory = Memory::new();
 
         // Pre-seed with a non-todo System message
         {
-            let mut mem = memory.write().unwrap();
+            let mem = &mut memory;
             mem.push(Message::new(Role::System, "Some other system message"));
         }
 
         let hook = TodoListHook::new(state);
-        hook.on_llm_start("test", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
 
-        let mem = memory.read().unwrap();
+        let mem = &memory;
         assert!(
-            mem.messages
+            mem.messages()
                 .iter()
                 .any(|m| m.role == Role::System && m.content == "Some other system message"),
             "non-todo System message should be preserved"
@@ -278,10 +247,10 @@ mod tests {
         // [COMPACT_SUMMARY].  A plan update then only invalidates the cache
         // prefix past the history boundary, never the compaction summary.
         let state = make_state(vec![make_item(1, "pending")]);
-        let memory = make_memory();
+        let mut memory = Memory::new();
 
         {
-            let mut mem = memory.write().unwrap();
+            let mem = &mut memory;
             mem.push(Message::new(Role::System, "[SYSPROMPT] static head"));
             mem.push(Message::new(
                 Role::System,
@@ -294,11 +263,11 @@ mod tests {
         }
 
         let hook = TodoListHook::new(state);
-        hook.on_llm_start("test", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
 
-        let mem = memory.read().unwrap();
+        let mem = &memory;
         let summary_pos = mem
-            .messages
+            .messages()
             .iter()
             .position(|m| {
                 m.content
@@ -306,12 +275,12 @@ mod tests {
             })
             .expect("[COMPACT_SUMMARY] message should be preserved");
         let todo_pos = mem
-            .messages
+            .messages()
             .iter()
             .position(|m| m.role == Role::System && m.content.starts_with(TODO_MARKER))
             .expect("[TODO] message should exist");
         let user_pos = mem
-            .messages
+            .messages()
             .iter()
             .position(|m| m.role == Role::User)
             .expect("user message should exist");

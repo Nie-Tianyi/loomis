@@ -3,7 +3,7 @@
 //! Pure type definitions with no dependency on the `App` state machine.
 //! Separated from [`super::app`] so the file doesn't grow to 1500 lines.
 
-use loomis_core::{CallOrigin, ThreadInfo};
+use loomis_core::CallOrigin;
 use std::time::SystemTime;
 
 // ── ChatMessage ──────────────────────────────────────────────────────────────────
@@ -185,6 +185,16 @@ pub static SLASH_COMMANDS: &[CommandInfo] = &[
         desc: "Start a new conversation",
     },
     CommandInfo {
+        name: "clear",
+        usage: "/clear",
+        desc: "Clear context and keep recorded history",
+    },
+    CommandInfo {
+        name: "rename",
+        usage: "/rename <title>",
+        desc: "Change this session's display title",
+    },
+    CommandInfo {
         name: "init",
         usage: "/init [text]",
         desc: "Initialize project rules (LOOMIS.md); text = extra instruction",
@@ -201,12 +211,12 @@ pub static SLASH_COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         name: "save",
-        usage: "/save <name>",
-        desc: "Save conversation as a named thread",
+        usage: "/save [title]",
+        desc: "Confirm writes and optionally update the title",
     },
     CommandInfo {
         name: "resume",
-        usage: "/resume [name]",
+        usage: "/resume [UUID]",
         desc: "Restore a saved thread",
     },
     CommandInfo {
@@ -275,16 +285,6 @@ pub fn truncate_for_display(text: &str, max_len: usize) -> String {
     format!("{}...", &text[..boundary])
 }
 
-/// Returns `true` if `name` is a valid thread name.
-///
-/// Delegates to [`loomis_core::is_valid_thread_name`] — the canonical check
-/// — so any name that passes validation will be preserved verbatim by the
-/// persistence layer.  Control characters and filesystem-illegal characters
-/// (`/`, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`) are rejected.
-pub fn is_valid_thread_name(name: &str) -> bool {
-    loomis_core::is_valid_thread_name(name)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,20 +315,11 @@ mod tests {
     }
 }
 
-/// A legacy snapshot or a JSONL title and UUID.
+/// Picker row with a stable identity independent of the optional title.
 #[derive(Clone, Debug)]
-pub enum ThreadRow {
-    /// Existing snapshot with count and date information.
-    Snapshot(ThreadInfo),
-    /// Stable session key and optional title.
-    Session(String, Option<String>),
-}
-impl ThreadRow {
-    /// Selection never uses the display title as a session identifier.
-    pub fn key(&self) -> &str {
-        match self {
-            Self::Snapshot(thread) => &thread.name,
-            Self::Session(id, _) => id,
-        }
-    }
+pub struct ThreadRow {
+    /// Canonical session UUID used by /resume.
+    pub id: String,
+    /// User-facing label only.
+    pub title: Option<String>,
 }

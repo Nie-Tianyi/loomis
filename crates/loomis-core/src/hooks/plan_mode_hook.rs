@@ -2,13 +2,13 @@
 //!
 //! When plan mode is active (toggled via a frontend's `/plan` command), this hook:
 //!
-//! 1. **Injects** a `[PLAN_MODE]` System message via [`on_llm_start`] so the
+//! 1. **Injects** a `[PLAN_MODE]` System message via `context_patch` so the
 //!    LLM knows it is in read-only research-and-planning mode.
-//! 2. **Blocks** write/edit/shell tools via [`before_tool_call`], with one
+//! 2. **Blocks** write/edit/shell tools via `before_tool_call`, with one
 //!    exception: `write` to the designated plan file is allowed.
 //!
-//! Uses the same patterns as [`TodoListHook`] (System message injection) and
-//! [`SandboxHook`] (tool blocking).
+//! Uses the same patterns as `TodoListHook` (System message injection) and
+//! `SandboxHook` (tool blocking).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -16,18 +16,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_oxide::engine::AgentHook;
-use agent_oxide::memory::SharedMemory;
-use agent_oxide::provider::{Message, Role, ToolCall};
-use agent_oxide::subagent::SubagentRegistry;
 
-use crate::hooks::insert_before_history;
+#[cfg(test)]
+use agent_oxide::provider::Message;
+use agent_oxide::provider::ToolCall;
+use agent_oxide::subagent::SubagentRegistry;
 
 // ── PlanModeState ─────────────────────────────────────────────────────────────
 
 /// Shared plan-mode toggle between a frontend and [`PlanModeHook`].
 ///
 /// The frontend writes `active` when the user toggles `/plan`; the hook reads
-/// it on every `before_tool_call` and `on_llm_start`.
+/// it on every `before_tool_call` and `context_patch`.
 pub struct PlanModeState {
     /// Whether plan mode is currently active.
     pub active: AtomicBool,
@@ -45,7 +45,7 @@ impl Default for PlanModeState {
 
 /// Marker prefix for the injected plan-mode System message.
 /// Follows the same convention as [`TODO_MARKER`](crate::tools::TODO_MARKER).
-const PLAN_MODE_MARKER: &str = "[PLAN_MODE]";
+pub(crate) const PLAN_MODE_MARKER: &str = "[PLAN_MODE]";
 
 /// Tool set a subagent definition may declare and still run in plan mode.
 ///
@@ -260,36 +260,14 @@ impl AgentHook for PlanModeHook {
         }
     }
 
-    /// Inject or remove the `[PLAN_MODE]` System message.
-    ///
-    /// Follows the same pattern as [`TodoListHook::on_llm_start`]:
-    /// - When plan mode is **active**: ensure exactly one `[PLAN_MODE]` System
-    ///   message exists at the tail of the System block (via
-    ///   [`insert_before_history`](crate::hooks::insert_before_history), so
-    ///   toggling plan mode only invalidates the cache prefix after the
-    ///   static system prompt + skills).
-    /// - When plan mode is **inactive**: remove any existing `[PLAN_MODE]`
-    ///   System message(s).
-    async fn on_llm_start(&self, _session_id: &str, memory: &SharedMemory) {
-        let is_active = self.plan_mode.active.load(Ordering::SeqCst);
-
-        let mut mem = match memory.write() {
-            Ok(m) => m,
-            Err(_) => return,
-        };
-
-        // Detect whether a [PLAN_MODE] message is present *before* removal,
-        // so we only log a transition when the state actually changes.
-        let had_plan_msg = mem
-            .messages
-            .iter()
-            .any(|m| m.role == Role::System && m.content.starts_with(PLAN_MODE_MARKER));
-
-        // Remove any existing [PLAN_MODE] System message(s).
-        mem.messages
-            .retain(|m| !(m.role == Role::System && m.content.starts_with(PLAN_MODE_MARKER)));
-
-        if is_active {
+    /// Keep one plan instruction while active and retire it when inactive.
+    /// Unchanged instructions produce no event.
+    async fn context_patch(
+        &self,
+        mem: &agent_oxide::Memory,
+    ) -> Result<Option<agent_oxide::memory::ContextPatch>, agent_oxide::AgentError> {
+        let mut contents = Vec::new();
+        if self.plan_mode.active.load(Ordering::SeqCst) {
             // Build the plan-mode system message from the prompt template.
             let plan_file_str = self.plan_file_path.display().to_string();
             let content = format!(
@@ -297,14 +275,9 @@ impl AgentHook for PlanModeHook {
                 include_str!("../../prompts/plan_mode.md")
                     .replace("{plan_file_path}", &plan_file_str)
             );
-            insert_before_history(&mut mem.messages, Message::new(Role::System, content));
-            tracing::info!(
-                path = %self.plan_file_path.display(),
-                "Plan mode active: [PLAN_MODE] system message injected",
-            );
-        } else if had_plan_msg {
-            tracing::info!("Plan mode exited: [PLAN_MODE] system message removed");
+            contents.push(content);
         }
+        Ok(mem.system_patch("plan_mode", PLAN_MODE_MARKER, contents)?)
     }
 }
 
@@ -320,10 +293,6 @@ mod tests {
         Arc::new(PlanModeState {
             active: AtomicBool::new(active),
         })
-    }
-
-    fn make_memory() -> SharedMemory {
-        Arc::new(std::sync::RwLock::new(Memory::new()))
     }
 
     fn make_hook(active: bool, plan_file: &Path, workspace: &Path) -> PlanModeHook {
@@ -532,19 +501,19 @@ mod tests {
     async fn test_injects_plan_mode_system_message_when_active() {
         let plan_file = Path::new("/ws/.loomis/plan.md");
         let hook = make_hook(true, plan_file, Path::new("/ws"));
-        let memory = make_memory();
+        let mut memory = Memory::new();
 
         // Pre-seed with a normal System message.
         {
-            let mut mem = memory.write().unwrap();
+            let mem = &mut memory;
             mem.push(Message::new(Role::System, "Normal system prompt"));
         }
 
-        hook.on_llm_start("test", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
 
-        let mem = memory.read().unwrap();
+        let mem = &memory;
         let plan_msg = mem
-            .messages
+            .messages()
             .iter()
             .find(|m| m.role == Role::System && m.content.starts_with(PLAN_MODE_MARKER));
         assert!(plan_msg.is_some(), "expected [PLAN_MODE] System message");
@@ -562,11 +531,11 @@ mod tests {
     #[tokio::test]
     async fn test_removes_plan_mode_system_message_when_inactive() {
         let hook = make_hook(false, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
-        let memory = make_memory();
+        let mut memory = Memory::new();
 
         // Pre-seed with a [PLAN_MODE] message.
         {
-            let mut mem = memory.write().unwrap();
+            let mem = &mut memory;
             mem.push(Message::new(
                 Role::System,
                 format!("{PLAN_MODE_MARKER}\n\nPlan mode instructions."),
@@ -574,17 +543,17 @@ mod tests {
             mem.push(Message::new(Role::System, "Normal system prompt"));
         }
 
-        hook.on_llm_start("test", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
 
-        let mem = memory.read().unwrap();
+        let mem = &memory;
         let plan_count = mem
-            .messages
+            .messages()
             .iter()
             .filter(|m| m.role == Role::System && m.content.starts_with(PLAN_MODE_MARKER))
             .count();
         assert_eq!(plan_count, 0, "[PLAN_MODE] message should be removed");
         assert!(
-            mem.messages
+            mem.messages()
                 .iter()
                 .any(|m| m.role == Role::System && m.content == "Normal system prompt"),
             "non-plan System message should be preserved"
@@ -595,22 +564,22 @@ mod tests {
     async fn test_replaces_existing_plan_mode_message() {
         let plan_file = Path::new("/ws/.loomis/plan.md");
         let hook = make_hook(true, plan_file, Path::new("/ws"));
-        let memory = make_memory();
+        let mut memory = Memory::new();
 
         // Pre-seed with an old [PLAN_MODE] message.
         {
-            let mut mem = memory.write().unwrap();
+            let mem = &mut memory;
             mem.push(Message::new(
                 Role::System,
                 format!("{PLAN_MODE_MARKER}\n\nOld plan mode content."),
             ));
         }
 
-        hook.on_llm_start("test", &memory).await;
+        crate::hooks::edit(&hook, &mut memory).await;
 
-        let mem = memory.read().unwrap();
+        let mem = &memory;
         let plan_count = mem
-            .messages
+            .messages()
             .iter()
             .filter(|m| m.role == Role::System && m.content.starts_with(PLAN_MODE_MARKER))
             .count();
@@ -619,7 +588,7 @@ mod tests {
             "should still have exactly one [PLAN_MODE] message"
         );
         let plan_msg = mem
-            .messages
+            .messages()
             .iter()
             .find(|m| m.role == Role::System && m.content.starts_with(PLAN_MODE_MARKER))
             .unwrap();

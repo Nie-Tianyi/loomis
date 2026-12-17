@@ -1299,18 +1299,7 @@ fn draw_thread_picker(frame: &mut Frame, area: Rect, picker: &ThreadPicker) {
         let is_selected = i == selected;
 
         let marker = if is_selected { " ▶ " } else { "   " };
-        let info = match t {
-            super::messages::ThreadRow::Session(id, title) => {
-                format!("{}  {id}", title.as_deref().unwrap_or("Untitled"))
-            }
-            super::messages::ThreadRow::Snapshot(t) => format!(
-                "{name:20}  {count:4} msgs  {chars:6} chars  {time}",
-                name = t.name,
-                count = t.message_count,
-                chars = format_human(t.total_chars, "k", "M"),
-                time = t.saved_at,
-            ),
-        };
+        let info = format!("{}  {}", t.title.as_deref().unwrap_or("Untitled"), t.id);
         let style = if is_selected {
             Style::default()
                 .fg(theme::ACCENT)

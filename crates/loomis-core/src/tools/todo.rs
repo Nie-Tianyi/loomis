@@ -9,7 +9,7 @@
 //! A companion [`TodoListHook`](crate::hooks::TodoListHook) maintains a
 //! `Role::System` message in [`SharedMemory`](agent_oxide::memory::SharedMemory) so the
 //! LLM sees its plan in context and the list survives compaction.  The hook
-//! fires in [`on_llm_start`](agent_oxide::engine::AgentHook::on_llm_start), AFTER all
+//! fires in [`context_patch`](agent_oxide::engine::AgentHook::context_patch), AFTER all
 //! tool results have been written — avoiding the API ordering constraint
 //! that tool results must immediately follow assistant `tool_calls`.
 
@@ -128,7 +128,7 @@ impl TodoTool {
     /// Core logic — validates, updates shared state, returns a summary.
     ///
     /// The companion [`TodoListHook`](crate::hooks::TodoListHook) handles
-    /// injecting the list as a System message in [`on_llm_start`], which
+    /// injecting the list as a System message in `context_patch`, which
     /// runs after all tool results have been written to memory — avoiding
     /// the API message-ordering constraint.
     fn execute_stream(&self, args: TodoToolArgs) -> Result<ProgressStream, ToolError> {
