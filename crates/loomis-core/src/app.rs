@@ -220,13 +220,13 @@ pub(crate) fn init_prompt(extra: Option<&str>) -> String {
 ///
 /// The returned [`AgentKit`] carries all shared state the runtime driver needs.
 pub(crate) async fn assemble(
-    api_key: &str,
-    workspace_root: &Path,
-    model: &str,
-    flash_model: &str,
+    config: &crate::CoreConfig,
     sandbox_config: &SandboxConfig,
-    sessions: &crate::runtime::Sessions,
+    sessions: &mut crate::runtime::Sessions,
 ) -> Result<AgentKit, BuildError> {
+    let workspace_root = config.workspace_root.as_path();
+    let model = config.model.as_str();
+    let flash_model = config.flash_model.as_str();
     // Own the config here so `clone()` below dereferences to the value
     // type (a `&T.clone()` would clone the reference).
 
@@ -313,10 +313,15 @@ pub(crate) async fn assemble(
     let run_metrics = Arc::new(RunMetrics::new());
 
     // ── LLM Clients ─────────────────────────────────────────────
-    let client = DeepSeekClient::new(api_key);
+    let client = DeepSeekClient::new(&config.api_key);
+    #[cfg(test)]
+    let client = match &config.test_endpoint {
+        Some(endpoint) => client.with_base_url(endpoint),
+        None => client,
+    };
     let subagent_client = client.clone(); // clone before client is moved into EngineContext
     let profile_client = client.clone(); // clone for ProfileHook synthesis
-    let compact_client = DeepSeekClient::new(api_key);
+    let compact_client = client.clone();
 
     // ── Subagent tools are registered below, after the parent tool set is
     // complete — the parent registry handed to SubagentTool::new must not
@@ -381,10 +386,23 @@ pub(crate) async fn assemble(
     })
     .await
     .map_err(|e| BuildError::Engine(agent_oxide::AgentError::Memory(e.to_string())))?;
-    let session =
-        agent_oxide::persistence::Session::create_with_messages(sessions.store.clone(), initial)
-            .await
-            .map_err(|e| BuildError::Engine(e.into()))?;
+    // Keep the fresh workspace seed separate from any resumed conversation.
+    sessions.initial = initial;
+    let session = if let Some(value) = &config.resume {
+        let id = value.parse().map_err(|_| {
+            BuildError::Engine(agent_oxide::AgentError::Memory(
+                "Expected a session UUID".into(),
+            ))
+        })?;
+        agent_oxide::persistence::Session::open(sessions.store.clone(), id).await
+    } else {
+        agent_oxide::persistence::Session::create_with_messages(
+            sessions.store.clone(),
+            sessions.initial.clone(),
+        )
+        .await
+    }
+    .map_err(|error| BuildError::Engine(error.into()))?;
     let memory = session.shared_memory();
     for def in subagent_registry.list() {
         if registry.has(&def.name) {

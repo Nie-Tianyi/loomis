@@ -28,6 +28,10 @@ pub enum SessionNotice {
 
 /// Controls shared with the context during explicit integration runs.
 pub(crate) struct Sessions {
+    /// Only the configured directory may supply a legacy file.
+    directory: PathBuf,
+    /// Fresh workspace instructions for /new, independent of startup restore.
+    pub(crate) initial: Vec<agent_oxide::Message>,
     /// Session namespace selected by configuration.
     pub(crate) store: Arc<JsonlStore>,
     /// Set before waiting for the old run, reset only after it drains.
@@ -42,7 +46,9 @@ impl Sessions {
     pub(super) fn new(directory: PathBuf) -> Self {
         let (replies, notices) = mpsc::unbounded_channel();
         Self {
-            store: Arc::new(JsonlStore::new(directory)),
+            store: Arc::new(JsonlStore::new(&directory)),
+            directory,
+            initial: Vec::new(),
             stop: watch::channel(false).0,
             replies,
             notices: Mutex::new(notices),
@@ -75,7 +81,17 @@ impl Sessions {
                 .await
                 .map_err(|error| error.to_string())?;
             for metadata in page.sessions {
-                threads.push((metadata.id.as_str().to_owned(), metadata.title));
+                let title = match metadata.origin {
+                    agent_oxide::persistence::HistoryOrigin::LegacyJson { source, .. } => {
+                        Some(format!(
+                            "{} (imported, partial history)",
+                            metadata.title.unwrap_or(source)
+                        ))
+                    }
+                    agent_oxide::persistence::HistoryOrigin::Masked => continue,
+                    agent_oxide::persistence::HistoryOrigin::Native => metadata.title,
+                };
+                threads.push((metadata.id.as_str().to_owned(), title));
             }
             after = page.next;
             if after.is_none() {
@@ -105,35 +121,68 @@ async fn drain(
     Ok(())
 }
 
-/// Rebuild the mutable tool state from the selected context. The UI and
-/// registered tools keep their existing handles across a switch.
-fn restore_tools(inner: &RuntimeInner, snapshot: &Memory) -> Result<(), String> {
-    let mut todos = Vec::new();
-    let mut active = std::collections::HashMap::new();
-    let mut plan = false;
-    for msg in snapshot
-        .messages()
-        .iter()
-        .filter(|m| m.role == Role::System)
-    {
-        plan |= msg.content.starts_with(crate::hooks::PLAN_MODE_MARKER);
-        if let Some(json) = msg.content.strip_prefix(crate::tools::TODO_MARKER) {
-            todos = serde_json::from_str(json.trim())
-                .map_err(|e| format!("Invalid saved todo list: {e}"))?;
+/// Parse saved prompts before handing off the current session. A malformed
+/// imported todo block must leave the old session and its UI state usable.
+struct SavedTools {
+    /// Restored task list.
+    todos: Vec<TodoItem>,
+    /// Activated skills keyed by their saved name.
+    active: std::collections::HashMap<String, String>,
+    /// Whether the workspace is in read-only planning mode.
+    plan: bool,
+}
+
+impl SavedTools {
+    /// Resolve anonymous legacy skills only when their exact body still exists.
+    fn read(inner: &RuntimeInner, snapshot: &Memory) -> Result<Self, String> {
+        let mut todos = Vec::new();
+        let mut active = std::collections::HashMap::new();
+        let mut plan = false;
+        for msg in snapshot
+            .messages()
+            .iter()
+            .filter(|m| m.role == Role::System)
+        {
+            plan |= msg.content.starts_with(crate::hooks::PLAN_MODE_MARKER);
+            if let Some(json) = msg.content.strip_prefix(crate::tools::TODO_MARKER) {
+                todos = serde_json::from_str(json.trim())
+                    .map_err(|e| format!("Invalid saved todo list: {e}"))?;
+            }
+            if let Some((name, content)) = agent_oxide::skills::SkillHook::saved_skill(msg) {
+                active.insert(name, content.to_owned());
+            } else if let Some(body) = msg.content.strip_prefix("[SKILL]\n\n")
+                && let Some(skill) = inner
+                    .skill_registry
+                    .list()
+                    .iter()
+                    .find(|skill| skill.content == body)
+            {
+                active.insert(skill.name.clone(), body.into());
+            }
         }
-        if let Some((name, content)) = agent_oxide::skills::SkillHook::saved_skill(msg) {
-            active.insert(name, content.to_owned());
-        }
+        Ok(Self {
+            todos,
+            active,
+            plan,
+        })
     }
-    let mut tasks = inner.todos.write().map_err(|_| "todo lock poisoned")?;
-    let mut skills = inner
-        .active_skills
-        .write()
-        .map_err(|_| "skill lock poisoned")?;
-    *tasks = todos;
-    *skills = active;
-    inner.plan_mode.active.store(plan, Ordering::SeqCst);
-    Ok(())
+    /// Swap all shared state without holding guards across asynchronous work.
+    fn install(self, inner: &RuntimeInner) -> Result<(), String> {
+        let Self {
+            todos,
+            active,
+            plan,
+        } = self;
+        let mut tasks = inner.todos.write().map_err(|_| "todo lock poisoned")?;
+        let mut skills = inner
+            .active_skills
+            .write()
+            .map_err(|_| "skill lock poisoned")?;
+        *tasks = todos;
+        *skills = active;
+        inner.plan_mode.active.store(plan, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 /// Apply the skill immediately through the same patch as the model's SkillTool.
@@ -211,15 +260,13 @@ pub(super) async fn drive(
     agent: Agent<DeepSeekClient>,
     mut commands: mpsc::UnboundedReceiver<RuntimeCommand>,
 ) -> Result<(), String> {
-    let initial = agent
-        .memory()
-        .read()
-        .map_err(|_| "initial memory poisoned")?
-        .to_context_vec();
     let mut agent = Arc::new(agent);
     let mut current: Option<JoinHandle<()>> = None;
-    sessions.notify(SessionNotice::Opened(agent.session_id().as_str().into()));
     let driving: Result<(), String> = async {
+        let snapshot = agent.memory().read().map_err(|error| error.to_string())?;
+        SavedTools::read(inner, &snapshot)?.install(inner)?;
+        drop(snapshot);
+        sessions.notify(SessionNotice::Opened(agent.session_id().as_str().into()));
         // Accept approvals while a run owns the context. Defer external edits
         // until the run finishes, and drain those edits before any handoff.
         let mut pending = std::collections::VecDeque::new();
@@ -256,6 +303,7 @@ pub(super) async fn drive(
                     | RuntimeCommand::CancelGeneration
                     | RuntimeCommand::ClearContext
                     | RuntimeCommand::ClearConversation
+                    | RuntimeCommand::ImportLegacy(_)
                     | RuntimeCommand::OpenSession(_)
                     | RuntimeCommand::RunAgent(_)
             ) {
@@ -335,15 +383,31 @@ pub(super) async fn drive(
                     match active.clear_context().await {
                         Ok(()) => {
                             let snapshot = active.memory().read().map_err(|e| e.to_string())?;
-                            restore_tools(inner, &snapshot)?;
+                            SavedTools::read(inner, &snapshot)?.install(inner)?;
                             inner.run_metrics.reset();
                             Ok(SessionNotice::Opened(active.session_id().as_str().into()))
                         }
                         Err(error) => Err(error.to_string()),
                     }
                 }
-                RuntimeCommand::ClearConversation | RuntimeCommand::OpenSession(_) => {
+                RuntimeCommand::ClearConversation
+                | RuntimeCommand::OpenSession(_)
+                | RuntimeCommand::ImportLegacy(_) => {
                     let next = match command {
+                        RuntimeCommand::ImportLegacy(name) => {
+                            // Reject path components and Windows alternate streams.
+                            if name.contains(['/', '\\', ':']) || !name.ends_with(".json") {
+                                sessions.notify(SessionNotice::Error(
+                                    "Expected a .json file name in the session directory".into(),
+                                ));
+                                continue;
+                            }
+                            agent_oxide::persistence::import_legacy_json(
+                                sessions.store.clone(),
+                                sessions.directory.join(name),
+                            )
+                            .await
+                        }
                         RuntimeCommand::OpenSession(value) => {
                             let Ok(id) = value.parse::<SessionId>() else {
                                 sessions
@@ -357,21 +421,37 @@ pub(super) async fn drive(
                             Session::open(sessions.store.clone(), id).await
                         }
                         _ => {
-                            Session::create_with_messages(sessions.store.clone(), initial.clone())
-                                .await
+                            Session::create_with_messages(
+                                sessions.store.clone(),
+                                sessions.initial.clone(),
+                            )
+                            .await
                         }
                     };
                     match next {
+                        Err(agent_oxide::persistence::StoreError::Exists(id)) => Err(format!(
+                            "Snapshot already imported. Use /resume {}",
+                            id.as_str()
+                        )),
                         Err(error) => Err(error.to_string()),
                         Ok(next) => {
+                            let saved = match SavedTools::read(inner, next.memory()) {
+                                Ok(saved) => saved,
+                                Err(error) => {
+                                    sessions.notify(SessionNotice::Error(error));
+                                    if let Err(error) = next.close().await {
+                                        sessions.notify(SessionNotice::Error(error.to_string()));
+                                    }
+                                    continue;
+                                }
+                            };
                             let active =
                                 Arc::get_mut(&mut agent).ok_or("previous run still active")?;
                             let expected = next.id();
 
                             let transition = active.switch_session(next).await;
                             if *active.session_id() == expected {
-                                let snapshot = active.memory().read().map_err(|e| e.to_string())?;
-                                restore_tools(inner, &snapshot)?;
+                                saved.install(inner)?;
                                 inner.run_metrics.reset();
                                 sessions.notify(SessionNotice::Opened(expected.as_str().into()));
                             }
@@ -399,7 +479,7 @@ mod tests {
     use super::*;
 
     /// Bound command waits so an unreleased lease fails the test.
-    async fn receive(runtime: &Runtime) -> SessionNotice {
+    pub(super) async fn receive(runtime: &Runtime) -> SessionNotice {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Some(notice) = runtime.session_notice() {
@@ -413,11 +493,64 @@ mod tests {
     }
 
     /// Extract the confirmed UUID before sending another command.
-    async fn opened(runtime: &Runtime) -> String {
+    pub(super) async fn opened(runtime: &Runtime) -> String {
         match receive(runtime).await {
             SessionNotice::Opened(id) => id,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Only trust files explicitly selected inside the configured directory.
+    #[tokio::test]
+    async fn legacy_import_rejects_traversal_and_does_not_duplicate_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let runtime = Runtime::build(CoreConfig::new("unused", root.path())).await?;
+        let _events = runtime.spawn();
+        let first = opened(&runtime).await;
+        let directory = root.path().join(".loomis/threads");
+        let path = directory.join("old.json");
+        let source = r#"{"version":1,"saved_at":"2025-10-11","messages":[{"role":"user","content":"old input"}]}"#;
+        std::fs::write(&path, source)?;
+        runtime.send(RuntimeCommand::ImportLegacy("../old.json".into()));
+        assert!(matches!(receive(&runtime).await, SessionNotice::Error(_)));
+        runtime.send(RuntimeCommand::ImportLegacy("old.json".into()));
+        let imported = opened(&runtime).await;
+        assert_ne!(first, imported);
+        assert_eq!(
+            runtime.ui().memory.read()?.messages()[0].content,
+            "old input"
+        );
+        runtime.send(RuntimeCommand::ImportLegacy("old.json".into()));
+        assert!(matches!(receive(&runtime).await, SessionNotice::Error(_)));
+        runtime.shutdown_and_wait().await?;
+        assert_eq!(std::fs::read_to_string(path)?, source);
+        assert_eq!(std::fs::read_dir(directory)?.count(), 3);
+        Ok(())
+    }
+
+    /// Application-specific metadata can be invalid even in a structurally
+    /// valid session. The current writer must survive that failed handoff.
+    #[tokio::test]
+    async fn malformed_saved_tasks_leave_active_session_writable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let runtime = Runtime::build(CoreConfig::new("unused", root.path())).await?;
+        let _events = runtime.spawn();
+        let first = opened(&runtime).await;
+        let invalid = Session::create_with_messages(
+            runtime.inner.sessions.store.clone(),
+            vec![agent_oxide::Message::new(Role::System, "[TODO] malformed")],
+        )
+        .await?;
+        let next = invalid.id();
+        invalid.close().await?;
+        runtime.send(RuntimeCommand::OpenSession(next.as_str().into()));
+        assert!(matches!(receive(&runtime).await, SessionNotice::Error(_)));
+        runtime.send(RuntimeCommand::SaveSession(None));
+        assert!(matches!(receive(&runtime).await,SessionNotice::Saved(id) if id==first));
+        runtime.shutdown_and_wait().await?;
+        Ok(())
     }
 
     /// Queue both commands before yielding on a single-thread runtime. The first
@@ -589,3 +722,6 @@ mod tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+mod acceptance;

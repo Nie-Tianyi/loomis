@@ -23,6 +23,11 @@ pub struct CoreConfig {
     pub sandbox: Option<SandboxConfig>,
     /// Session directory relative to the workspace, or an absolute path.
     pub sessions_dir: PathBuf,
+    /// Open this existing session before constructing the agent.
+    pub resume: Option<String>,
+    /// Local fixture endpoint. Never change process-wide provider settings.
+    #[cfg(test)]
+    pub(crate) test_endpoint: Option<String>,
 }
 
 impl CoreConfig {
@@ -34,7 +39,16 @@ impl CoreConfig {
             flash_model: DEFAULT_FLASH_MODEL.into(),
             sandbox: None,
             sessions_dir: ".loomis/threads".into(),
+            resume: None,
+            #[cfg(test)]
+            test_endpoint: None,
         }
+    }
+
+    /// Resume directly on startup without creating a throwaway session.
+    pub fn resume(mut self, id: impl Into<String>) -> Self {
+        self.resume = Some(id.into());
+        self
     }
 
     pub fn model(mut self, model: impl Into<String>) -> Self {

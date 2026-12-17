@@ -71,6 +71,8 @@ pub enum RuntimeCommand {
     ListSessions,
     /// Switch to a saved session by canonical UUID.
     OpenSession(String),
+    /// Import a single legacy file name from the session directory.
+    ImportLegacy(String),
     /// Signal the driver task to exit.
     Shutdown,
 }
@@ -201,17 +203,10 @@ impl Runtime {
     /// Assemble the agent (tools, hooks, sandbox, channels).
     /// JSONL setup awaits exclusive creation and synchronization.
     pub async fn build(config: CoreConfig) -> Result<Self, BuildError> {
-        let sessions = Sessions::new(config.workspace_root.join(&config.sessions_dir));
+        let mut sessions = Sessions::new(config.workspace_root.join(&config.sessions_dir));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<RuntimeCommand>();
-        let kit: AgentKit = app::assemble(
-            &config.api_key,
-            &config.workspace_root,
-            &config.model,
-            &config.flash_model,
-            &config.resolve_sandbox(),
-            &sessions,
-        )
-        .await?;
+        let kit: AgentKit =
+            app::assemble(&config, &config.resolve_sandbox(), &mut sessions).await?;
         let AgentKit {
             agent,
             memory,

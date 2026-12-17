@@ -1,0 +1,431 @@
+//! Drive the production runtime over loopback HTTP, including a new process
+//! for the resumed turn. No provider key, network service or global env mutation.
+use super::*;
+use agent_oxide::{
+    events::{EventKind, ToolStatus},
+    persistence::{Trajectory, load_trajectory},
+};
+use serde_json::{Value, json};
+use std::{path::Path, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+};
+
+/// A bounded local HTTP exchange. Closing each connection avoids keepalive state.
+async fn exchange(
+    listener: &TcpListener,
+    status: &str,
+    body: String,
+) -> Result<Value, std::io::Error> {
+    let (mut socket, _) = listener.accept().await?;
+    let mut reader = BufReader::new(&mut socket);
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse::<usize>().ok();
+        }
+    }
+    let mut request = vec![0; length.ok_or(std::io::ErrorKind::InvalidData)?];
+    reader.read_exact(&mut request).await?;
+    let mime = if body.starts_with("data:") {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
+    let frame = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: {mime}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(frame.as_bytes()).await?;
+    Ok(serde_json::from_slice(&request)?)
+}
+
+/// Exceed the production retention window. The first group includes a policy
+/// rejection and a failed read. All paths are in the temporary workspace.
+fn tools(round: usize) -> Value {
+    let calls = (0..if round == 1 { 18 } else { 16 })
+        .map(|index| {
+            let (name, arguments) = match index {
+                16 => ("read", json!({"file_path":"missing.txt"})),
+                17 => ("shell", json!({"command":"echo denied"})),
+                _ => ("read", json!({"file_path":"fixture.txt"})),
+            };
+            json!({"id":format!("call-{round}-{index}"),"type":"function","index":index,
+            "function":{"name":name,"arguments":arguments.to_string()}})
+        })
+        .collect::<Vec<_>>();
+    json!({"tool_calls":calls})
+}
+
+/// Return either an SSE model response or a non-streaming summary.
+fn response(delta: Value, reason: &str, summary: bool) -> String {
+    let tokens = if reason == "tool_calls" { 1_000_001 } else { 5 };
+    let mut reply = json!({"id":"fixture","object":"chat.completion","created":1,"model":"test",
+        "choices":[{"index":0,"finish_reason":reason}],
+        "usage":{"prompt_tokens":tokens,"completion_tokens":1,"total_tokens":tokens+1}});
+    if summary {
+        reply["choices"][0]["message"] = delta;
+        reply.to_string()
+    } else {
+        reply["choices"][0]["delta"] = delta;
+        format!("data: {reply}\n\ndata: [DONE]\n\n")
+    }
+}
+
+/// Verify a complete terminal pair for the current run.
+async fn done(events: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Result<(), String> {
+    let mut completed = false;
+    while let Some(event) = events.recv().await {
+        match event {
+            AgentEvent::RunCompleted { .. } if !completed => completed = true,
+            AgentEvent::Done if completed => return Ok(()),
+            AgentEvent::RunFailed { error } => return Err(error),
+            AgentEvent::RunCompleted { .. } | AgentEvent::Cancelled | AgentEvent::Done => {
+                return Err("unexpected terminal".into());
+            }
+            _ => {}
+        }
+    }
+    Err("missing Done".into())
+}
+
+/// Execute one turn and compare all serialized requests with their replay prefixes.
+async fn turn(root: &Path, existing: Option<String>) -> Result<String, Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut config = CoreConfig::new("fixture", root);
+    config.test_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    let resumed = existing.is_some();
+    if let Some(id) = &existing {
+        config = config.resume(id);
+    }
+    let runtime = Runtime::build(config).await?;
+    let mut events = runtime.spawn();
+    let id = super::tests::opened(&runtime).await;
+    let ui = runtime.ui();
+    if let Some(previous) = existing {
+        assert_eq!(id, previous);
+        let history = load_trajectory(runtime.inner.sessions.store.as_ref(), id.parse()?).await?;
+        assert_eq!(
+            ui.memory.read()?.messages(),
+            history.restore_memory()?.messages()
+        );
+        assert!(ui.plan_mode.active.load(Ordering::SeqCst));
+    } else {
+        runtime.set_plan_mode(true);
+    }
+    let model = async {
+        let mut requests = Vec::new();
+        if !resumed {
+            requests.push(exchange(&listener, "503 Unavailable", "{}".into()).await?);
+            for round in 1..=2 {
+                requests.push(
+                    exchange(
+                        &listener,
+                        "200 OK",
+                        response(tools(round), "tool_calls", false),
+                    )
+                    .await?,
+                );
+                let summary = response(
+                    json!({"role":"assistant","content":format!("summary-{round}")}),
+                    "stop",
+                    true,
+                );
+                let request = exchange(&listener, "200 OK", summary).await?;
+                assert_eq!(request["stream"], false);
+                if round == 1 {
+                    requests.push(
+                        exchange(
+                            &listener,
+                            "200 OK",
+                            response(json!({"content":"partial"}), "length", false),
+                        )
+                        .await?,
+                    );
+                }
+            }
+        }
+        requests.push(
+            exchange(
+                &listener,
+                "200 OK",
+                response(json!({"content":"done"}), "stop", false),
+            )
+            .await?,
+        );
+        Ok::<_, std::io::Error>(requests)
+    };
+    runtime.run_agent(if resumed { "continue" } else { "start" }.into());
+    let (completed, requests) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(done(&mut events), model)
+    })
+    .await?;
+    completed?;
+    let requests = requests?;
+    let live = ui.run_metrics.snapshot();
+    let run = live.run_id.ok_or("missing run ID")?;
+    runtime.shutdown_and_wait().await?;
+    assert!(events.try_recv().is_err());
+    let directory = root.join(".loomis/threads");
+    assert_eq!(std::fs::read_dir(&directory)?.count(), 1);
+    let history = load_trajectory(&JsonlStore::new(directory), id.parse()?).await?;
+    assert_eq!(
+        crate::RunSnapshot::from_events(history.run(run).map(|(_, event)| event)),
+        live
+    );
+    let mut dispatch = 0;
+    let mut edits = Vec::new();
+    let mut originals = 0;
+    for (seq, event) in history.run(run) {
+        match &event.kind {
+            EventKind::LlmRequested {
+                context_version, ..
+            } => {
+                let batches: Vec<_> = history
+                    .batches
+                    .iter()
+                    .filter(|batch| batch.receipt().last.0.get() <= seq)
+                    .cloned()
+                    .collect();
+                let through = batches.last().ok_or("empty prefix")?.receipt().last;
+                let context = Trajectory { through, batches }.restore_memory()?;
+                assert_eq!(Some(context.version()), *context_version);
+                assert_eq!(
+                    serde_json::to_value(context.messages())?,
+                    requests[dispatch]["messages"]
+                );
+                dispatch += 1;
+            }
+            EventKind::ToolResult {
+                message,
+                status: ToolStatus::Succeeded,
+                ..
+            } => {
+                assert!(message.body.content.contains("original-body"));
+                originals += 1;
+            }
+            EventKind::ContextEdited(patch) if patch.origin().ends_with("_compact") => {
+                edits.push(patch.origin())
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(dispatch, requests.len());
+    if resumed {
+        assert_eq!((live.steps, live.retries, live.tool_calls), (1, 0, 0));
+        assert!(requests[0]["messages"].to_string().contains("summary-2"));
+    } else {
+        assert_eq!(edits, ["micro_compact", "macro_compact"].repeat(2));
+        assert_eq!(
+            (originals, live.tool_errors, live.tool_rejections),
+            (32, 1, 1)
+        );
+        assert_eq!(
+            (
+                live.steps,
+                live.retries,
+                live.length_stops,
+                live.auxiliary_calls
+            ),
+            (4, 1, 1, 2)
+        );
+    }
+    Ok(id)
+}
+
+/// Reopen the only log from a clean test process with no shared heap state.
+#[tokio::test]
+async fn compact_restart_and_continue() -> Result<(), Box<dyn std::error::Error>> {
+    if let (Ok(root), Ok(id)) = (
+        std::env::var("LOOMIS_TEST_RESTART_ROOT"),
+        std::env::var("LOOMIS_TEST_RESTART_ID"),
+    ) {
+        turn(Path::new(&root), Some(id)).await?;
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    std::fs::write(root.path().join("fixture.txt"), "original-body")?;
+    let id = turn(root.path(), None).await?;
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "runtime::sessions::acceptance::compact_restart_and_continue",
+        ])
+        .env("LOOMIS_TEST_RESTART_ROOT", root.path())
+        .env("LOOMIS_TEST_RESTART_ID", id)
+        .output()?;
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    Ok(())
+}
+
+/// The question waits synchronously inside one of two parallel tools. A
+/// switch must release the router, drain both results, then reset the UI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn pending_intervention_drains_on_cancel_switch_and_exit()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (action, approval) in ["cancel", "switch", "exit"]
+        .into_iter()
+        .flat_map(|action| [(action, false), (action, true)])
+    {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("fixture.txt"), "original-body")?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut config = CoreConfig::new("fixture", root.path());
+        config.test_endpoint = Some(format!("http://{}", listener.local_addr()?));
+        let runtime = Runtime::build(config).await?;
+        let mut events = runtime.spawn();
+        let first = super::tests::opened(&runtime).await;
+        // One prompt runs before dispatch and the other inside the tool task.
+        let (name, arguments) = if approval {
+            ("shell", json!({"command":"echo first && echo second"}))
+        } else {
+            ("ask_user_question", json!({"question":"Continue?"}))
+        };
+        let group = json!({"tool_calls":[
+            {"id":"a","type":"function","index":0,"function":{"name":name,"arguments":arguments.to_string()}},
+            {"id":"b","type":"function","index":1,"function":{"name":"read","arguments":json!({"file_path":"fixture.txt"}).to_string()}}
+        ]});
+        runtime.run_agent("question".into());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            exchange(&listener, "200 OK", response(group, "tool_calls", false)).await?;
+            loop {
+                match events.recv().await {
+                    Some(AgentEvent::InterventionRequired(_)) => break,
+                    None | Some(AgentEvent::Done) => return Err("missing intervention".into()),
+                    _ => {}
+                }
+            }
+            match action {
+                "cancel" => runtime.cancel_generation(),
+                "switch" => runtime.clear_conversation(),
+                _ => runtime.shutdown(),
+            }
+            let mut cancelled = false;
+            loop {
+                match events.recv().await {
+                    Some(AgentEvent::Cancelled) if !cancelled => cancelled = true,
+                    Some(AgentEvent::Done) if cancelled => break,
+                    Some(
+                        AgentEvent::RunCompleted { .. }
+                        | AgentEvent::RunFailed { .. }
+                        | AgentEvent::Done
+                        | AgentEvent::Cancelled,
+                    )
+                    | None => return Err("unexpected terminal".into()),
+                    _ => {}
+                }
+            }
+            if action == "switch" {
+                assert_ne!(super::tests::opened(&runtime).await, first);
+                assert!(
+                    !runtime
+                        .ui()
+                        .memory
+                        .read()?
+                        .messages()
+                        .iter()
+                        .any(|message| message.role == Role::Tool)
+                );
+            }
+            runtime.shutdown_and_wait().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await??;
+        assert!(events.try_recv().is_err());
+        let store = JsonlStore::new(root.path().join(".loomis/threads"));
+        let history = load_trajectory(&store, first.parse()?).await?;
+        let metrics = crate::RunSnapshot::from_events(history.events().map(|(_, event)| event));
+        assert_eq!(
+            (metrics.state, metrics.tool_calls, metrics.interventions),
+            (crate::RunState::Cancelled, if approval { 0 } else { 2 }, 1)
+        );
+        assert!(history.unfinished_runs().is_empty());
+        assert_eq!(
+            history
+                .restore_memory()?
+                .messages()
+                .iter()
+                .filter(|body| body.role == Role::Tool)
+                .count(),
+            2
+        );
+    }
+    Ok(())
+}
+
+/// Reject an oversized input before model dispatch. A failed writer cannot
+/// emit success on either the run stream or the session command channel.
+#[tokio::test]
+async fn failed_commit_reaches_ui_and_shutdown() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let runtime = Runtime::build(CoreConfig::new("unused", root.path())).await?;
+    let mut events = runtime.spawn();
+    let id = super::tests::opened(&runtime).await;
+    runtime.run_agent("x".repeat(agent_oxide::jsonl::MAX_FRAME));
+    let mut failed = false;
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(15), events.recv()).await? {
+        match event {
+            AgentEvent::RunStarted { .. } => {}
+            AgentEvent::RunFailed { .. } if !failed => failed = true,
+            AgentEvent::Done if failed => break,
+            _ => return Err("unexpected UI event after failed write".into()),
+        }
+    }
+    assert!(failed);
+    runtime.send(RuntimeCommand::SaveSession(None));
+    assert!(matches!(
+        super::tests::receive(&runtime).await,
+        SessionNotice::Error(_)
+    ));
+    assert!(runtime.shutdown_and_wait().await.is_err());
+    let store = JsonlStore::new(root.path().join(".loomis/threads"));
+    let history = load_trajectory(&store, id.parse()?).await?;
+    assert_eq!(history.unfinished_runs().len(), 1);
+    assert_eq!(history.events().count(), 1);
+    Ok(())
+}
+
+/// A direct user tool owns its writer until its result is paired. Cancellation
+/// and shutdown queued behind it must not drop the result or create a new run.
+#[tokio::test]
+async fn shutdown_drains_the_original_user_command() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let runtime = Runtime::build(CoreConfig::new("unused", root.path())).await?;
+    let mut events = runtime.spawn();
+    let id = super::tests::opened(&runtime).await;
+    runtime.run_shell("echo final-user-output".into());
+    let dispatch = tokio::time::timeout(Duration::from_secs(10), events.recv()).await?;
+    assert!(matches!(dispatch, Some(AgentEvent::ToolCall { .. })));
+    runtime.cancel_generation();
+    runtime.shutdown_and_wait().await?;
+    let store = JsonlStore::new(root.path().join(".loomis/threads"));
+    let history = load_trajectory(&store, id.parse()?).await?;
+    assert!(history.unfinished_runs().is_empty());
+    assert!(
+        history
+            .restore_memory()?
+            .messages()
+            .iter()
+            .any(|message| message.role == Role::Tool
+                && message.content.contains("final-user-output"))
+    );
+    assert_eq!(
+        history
+            .events()
+            .filter(|(_, event)| matches!(event.kind, EventKind::RunFinished { succeeded: true }))
+            .count(),
+        1
+    );
+    Ok(())
+}

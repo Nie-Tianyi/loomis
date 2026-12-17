@@ -761,6 +761,9 @@ impl App {
                 (!rest.is_empty()).then(|| rest.to_string()),
             )));
         }
+        if cmd == "/import" {
+            return Some(Some(RuntimeCommand::ImportLegacy(rest.to_owned())));
+        }
         if cmd == "/resume" {
             if rest.is_empty() {
                 self.open_thread_picker();
@@ -956,6 +959,7 @@ impl App {
                     "                    with text, enter plan mode and make the plan",
                     "  /approve       — approve plan and exit plan mode",
                     "  /save [title]   — confirm writes and optionally rename",
+                    "  /import <file.json> — import a trusted snapshot from the threads directory (partial history)",
                     "  /resume [UUID] — restore by UUID or open the picker",
                     "  /threads       — open thread picker",
                     "  /stats         — memory statistics",

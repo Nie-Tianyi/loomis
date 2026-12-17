@@ -28,6 +28,11 @@ The driver in `runtime/sessions.rs` owns one exclusive writer under
 save, skill, list and switch outcomes. `/save` waits for prior writes.
 `/rename` changes metadata. `/clear` retires the active context while keeping
 history. `/new` creates a separate session. `/resume` accepts a UUID.
+Start directly with `loomis --resume <UUID>` or `CoreConfig::resume`.
+Use `/import old.json` for a trusted v1 snapshot in the session directory.
+The source stays intact and its SHA-256 identifies duplicates. Show partial
+history for imports. Never replay unresolved tool side effects. Loomis uses
+full plaintext bodies. Masked evaluation archives cannot resume.
 
 Use read-only snapshots and `AgentHook::context_patch` for dynamic prompts.
 Rebuild skill, todo and plan state from the selected context. Queue direct

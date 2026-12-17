@@ -215,6 +215,11 @@ pub static SLASH_COMMANDS: &[CommandInfo] = &[
         desc: "Confirm writes and optionally update the title",
     },
     CommandInfo {
+        name: "import",
+        usage: "/import <file.json>",
+        desc: "Open a trusted legacy snapshot with partial history",
+    },
+    CommandInfo {
         name: "resume",
         usage: "/resume [UUID]",
         desc: "Restore a saved thread",

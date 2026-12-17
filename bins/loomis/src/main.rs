@@ -101,13 +101,18 @@ async fn main() {
     // Assemble the agent runtime. Sandbox config is loaded from
     // `.loomis/config.toml` inside the core (with safe defaults on failure);
     // the audit path override lives there too.
-    let runtime = match Runtime::build(
-        CoreConfig::new(&api_key, &cwd)
-            .model(&model)
-            .flash_model(&flash_model),
-    )
-    .await
-    {
+    let mut config = CoreConfig::new(&api_key, &cwd)
+        .model(&model)
+        .flash_model(&flash_model);
+    let mut arguments = std::env::args().skip(1);
+    if arguments.next().as_deref() == Some("--resume") {
+        let Some(id) = arguments.next() else {
+            eprintln!("Usage: loomis --resume <UUID>");
+            return;
+        };
+        config = config.resume(id);
+    }
+    let runtime = match Runtime::build(config).await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(error = %e, "Failed to build agent runtime");
