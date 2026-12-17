@@ -26,7 +26,7 @@ mod user_shell;
 pub use agent_oxide::engine::{AgentEvent, CallOrigin, InterventionResponse, panic_message};
 pub use agent_oxide::events::RunId;
 pub use agent_oxide::memory::{Memory, PendingHints, SharedMemory};
-pub use agent_oxide::observability::TraceStore;
+pub use agent_oxide::observability::{RunMetrics, RunSnapshot, RunState};
 
 pub use agent_oxide::provider::{Message, Role};
 pub use agent_oxide::sandbox::SandboxConfig;

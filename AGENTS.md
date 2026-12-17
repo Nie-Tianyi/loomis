@@ -216,18 +216,17 @@ missing). Shell output is capped at 100 KB.
 Hooks run in registration order:
 
 1. `SystemPromptHook` checks the workspace seed after a clear.
-2. `ObservabilityHook` records live metrics.
-3. `SkillHook` restores named skill instructions.
-4. `PlanModeHook` controls tools and the plan prompt.
-5. `ProfileHook` maintains the workspace profile.
-6. `MicroCompactHook` replaces old tool output revisions.
-7. `MacroCompactHook` summarizes complete groups.
-8. `TodoListHook` refreshes the task list.
-9. `SandboxHook` enforces command policy.
+2. `SkillHook` restores named skill instructions.
+3. `PlanModeHook` controls tools and the plan prompt.
+4. `ProfileHook` maintains the workspace profile.
+5. `MicroCompactHook` replaces old tool output revisions.
+6. `MacroCompactHook` summarizes complete groups.
+7. `TodoListHook` refreshes the task list.
+8. `SandboxHook` enforces command policy.
 
 ### Plan Mode
 
-`/plan` toggles read-only mode (`PlanModeHook`, position 4). Allowed: `read`,
+`/plan` toggles read-only mode (`PlanModeHook`, position 3). Allowed: `read`,
 `ls`, `glob`, `grep`, `calculator`, `ask_user_question`, `todo`,
 read-only subagent tools (subagents whose declared tool set is a subset of
 read/ls/glob/grep/calculator), `enter_plan_mode`, `exit_plan_mode`, `write`
@@ -280,10 +279,8 @@ A `[PROFILE]` System message is injected at the tail of the System block by
   becoming a tool named after its `name` field; `investigator.md` (read-only
   tools: read/ls/glob/grep/calculator) is seeded on first run, equivalent to
   the pre-0.7.0 `task` tool. `model` falls back to the flash model.
-- **Observability**: `ObservabilityHook` writes `TraceEvent`s to a shared
-  `Arc<TraceStore>`; events also flow via `tracing` to
-  `.loomis/logs/loomis.log` (daily rotation). Lock-free `RunMetrics` atomics
-  power the TUI status bar.
+- **Observability** — RunMetrics and TracingObserver consume confirmed events.
+  The TUI reads a snapshot per frame. Reset counters at session switches.
 
 ### Runtime artifacts (`.loomis/` in the workspace)
 

@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 use agent_oxide::deepseek::DeepSeekClient;
 use agent_oxide::engine::{Agent, EngineContext};
 use agent_oxide::memory::{PendingHints, SharedMemory};
-use agent_oxide::observability::TraceStore;
+use agent_oxide::observability::RunMetrics;
 
 use agent_oxide::skills::SkillRegistry;
 use agent_oxide::subagent::{SubagentRegistry, SubagentTool};
@@ -17,8 +17,8 @@ use tokio::sync::mpsc;
 use agent_oxide::sandbox::SandboxConfig;
 
 use crate::hooks::{
-    ObservabilityHook, PlanModeHook, PlanModeState, ProfileHook, SandboxHook, SkillHook,
-    SystemPromptHook, TodoListHook,
+    PlanModeHook, PlanModeState, ProfileHook, SandboxHook, SkillHook, SystemPromptHook,
+    TodoListHook,
 };
 use crate::runtime::BuildError;
 use crate::tools::{
@@ -50,8 +50,8 @@ pub(crate) struct AgentKit {
     pub pending_hints: PendingHints,
     /// Shared todo list state — written by [`TodoTool`], read by frontend status bars.
     pub todos: Arc<RwLock<Vec<TodoItem>>>,
-    /// Shared trace store — written by [`ObservabilityHook`], read by frontends.
-    pub trace_store: Arc<TraceStore>,
+    /// Confirmed run counters for the frontend.
+    pub run_metrics: Arc<RunMetrics>,
     /// Shared plan-mode toggle between frontend and [`PlanModeHook`].
     pub plan_mode: Arc<PlanModeState>,
     /// Directory where approved plans are archived (`.loomis/plan/`).
@@ -309,8 +309,8 @@ pub(crate) async fn assemble(
 
     // ── Memory ───────────────────────────────────────────────
 
-    // ── Trace store (observability) ──────────────────────────
-    let trace_store = Arc::new(TraceStore::new());
+    // ── Run metrics ──────────────────────────
+    let run_metrics = Arc::new(RunMetrics::new());
 
     // ── LLM Clients ─────────────────────────────────────────────
     let client = DeepSeekClient::new(api_key);
@@ -400,8 +400,7 @@ pub(crate) async fn assemble(
             &registry,
             memory.clone(),
             flash_model,
-        )
-        .with_trace_store(trace_store.clone());
+        );
         registry.register(Arc::new(tool));
         subagent_names.push(def.name.clone());
     }
@@ -421,9 +420,6 @@ pub(crate) async fn assemble(
     let audit_logger = Arc::new(AuditLogger::new(sandbox_config, workspace_root));
 
     // ── Hooks ─────────────────────────────────────────────────
-
-    // ObservabilityHook — full-chain trace event collection.
-    let observability_hook = ObservabilityHook::new(trace_store.clone(), memory.clone());
 
     // PlanModeHook — restricts tools in plan mode, injects plan-mode prompt.
     let plan_mode_hook = PlanModeHook::new(
@@ -474,7 +470,6 @@ pub(crate) async fn assemble(
     // before summarizing. The more volatile todo prompt follows compaction.
     let hooks: Vec<Box<dyn agent_oxide::engine::AgentHook>> = vec![
         Box::new(system_prompt_hook),
-        Box::new(observability_hook),
         Box::new(SkillHook::new(active_skills.clone())),
         Box::new(plan_mode_hook),
         Box::new(profile_hook),
@@ -488,6 +483,8 @@ pub(crate) async fn assemble(
     let context = EngineContext::from_session(client, session, registry, model)
         .cancellation(sessions.stop.subscribe())
         .hooks(hooks)
+        .metrics(run_metrics.clone())
+        .observer(Arc::new(agent_oxide::observability::TracingObserver))
         .max_steps(999)
         .max_retries(3)
         .streaming(true)
@@ -508,7 +505,7 @@ pub(crate) async fn assemble(
         response_router,
         pending_hints,
         todos: todo_state,
-        trace_store,
+        run_metrics,
         plan_mode,
         plan_dir,
         skill_registry,

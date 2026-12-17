@@ -199,34 +199,18 @@ missing). Shell output is capped at 100 KB.
 
 Hooks run in registration order:
 
-1. `SystemPromptHook` — seed system prompts on run start
-2. `ObservabilityHook` — full-chain trace event collection
-3. `PersistenceHook` — save conversation after each run
-4. `SkillHook` — maintain `[SKILL]` System messages (framework `skills::SkillHook`)
-5. `PlanModeHook` — plan-mode filtering + prompt injection (registered after
-   Skill so toggling `/plan` only invalidates the cache prefix past the
-   stable system prompt + skills)
-6. `ProfileHook` — maintain `[PROFILE]` System message + synthesis
-7. `MicroCompactHook` — tool output clearing — runs **before** the macro
-   summariser so the compaction input is already placeholder-sized, not raw
-   tool dumps
-8. `MacroCompactHook` — LLM summarisation — registered before TodoListHook
-   so `[COMPACT_SUMMARY]` sits before `[TODO]` in the System block: the
-   summary only changes when compaction fires (rare), `[TODO]` on every plan
-   update
-9. `TodoListHook` — maintain `[TODO]` System message — the most volatile
-   injector; registered last so it lands at the very tail of the System
-   block (after `[COMPACT_SUMMARY]`, hugging the history). All injectors use
-   `insert_before_history` (from `agent_oxide::util`), never `insert(0, …)`,
-   to avoid invalidating the prompt-cache prefix
-10. `SandboxHook` — security sandbox
-
-Order matters: System-prompt/skill/profile injectors run before compaction so
-their messages survive; SandboxHook runs last so it sees the final tool call.
+1. `SystemPromptHook` checks the workspace seed after a clear.
+2. `SkillHook` restores named skill instructions.
+3. `PlanModeHook` controls tools and the plan prompt.
+4. `ProfileHook` maintains the workspace profile.
+5. `MicroCompactHook` replaces old tool output revisions.
+6. `MacroCompactHook` summarizes complete groups.
+7. `TodoListHook` refreshes the task list.
+8. `SandboxHook` enforces command policy.
 
 ### Plan Mode
 
-`/plan` toggles read-only mode (`PlanModeHook`, position 5). Allowed: `read`,
+`/plan` toggles read-only mode (`PlanModeHook`, position 3). Allowed: `read`,
 `ls`, `glob`, `grep`, `calculator`, `ask_user_question`, `todo`,
 read-only subagent tools (subagents whose declared tool set is a subset of
 read/ls/glob/grep/calculator), `enter_plan_mode`, `exit_plan_mode`, `write`
@@ -280,10 +264,8 @@ A `[PROFILE]` System message is injected at the tail of the System block by
   becoming a tool named after its `name` field; `investigator.md` (read-only
   tools: read/ls/glob/grep/calculator) is seeded on first run, equivalent to
   the pre-0.7.0 `task` tool. `model` falls back to the flash model.
-- **Observability**: `ObservabilityHook` writes `TraceEvent`s to a shared
-  `Arc<TraceStore>`; events also flow via `tracing` to
-  `.loomis/logs/loomis.log` (daily rotation). Lock-free `RunMetrics` atomics
-  power the TUI status bar.
+- **Observability** — RunMetrics and TracingObserver consume confirmed events.
+  The TUI reads a snapshot per frame. Reset counters at session switches.
 
 ### Runtime artifacts (`.loomis/` in the workspace)
 

@@ -209,15 +209,15 @@ user `!command` invocations.
 Config: `.loomis/config.toml` → `SandboxConfig` (safe defaults if missing).
 Shell output is capped at **100 KB**.
 
-### Observability (full-chain tracing)
-`ObservabilityHook` captures lifecycle events with timing data and token
-counts via a side channel (`Arc<TraceStore>`) shared between agent task and
-TUI. `TraceStore` is a thread-safe ring buffer (4096 entries) with lock-free
-`RunMetrics` atomics. All trace events are automatically written to
-`.loomis/logs/loomis.log` (daily rolling).
+### Observability
+
+The UI reads a coherent `RunMetrics` snapshot. It distinguishes logical
+calls, retries, executions and denials. The token total includes child
+and auxiliary usage once. `+?` indicates missing usage. The engine sends
+confirmed events to `TracingObserver` separately for structured logging.
 
 ### Plan Mode (read-only research & planning)
-Toggled via `/plan`. `PlanModeHook` runs at position 4 (after `SkillHook`) —
+Toggled via `/plan`. `PlanModeHook` runs at position 3 (after `SkillHook`) —
 `before_tool_call` blocks write/edit/shell (except `.loomis/plan.md`).
 Allowed tools: `read`,
 `ls`, `glob`, `grep`, `calculator`, `ask_user_question`, `todo`, read-only
@@ -287,14 +287,13 @@ conservative — only non-empty synthesis fields overwrite existing values.
 
 `SystemPromptHook` (seed prompts with tool list + skill list + subagent list + env context + project rules),
 `PlanModeHook` (tool restriction),
-`ObservabilityHook` (trace collection),
 `TodoListHook` (sync todo state),
 `ProfileHook` (build + inject `[PROFILE]` System message),
 `SandboxHook` (security) +
 framework hooks: `SkillHook` (skills, syncs active skills to `[SKILL]`
 System messages), `MicroCompactHook` + `MacroCompactHook<C>` (compact
-module), `ObservabilityHook` (observability).
-Registration order in loomis-core's assembly: system_prompt → observability →
+module).
+Registration order in loomis-core's assembly: system_prompt →
 skill → plan_mode → profile → micro_compact → macro_compact →
 todo_list → sandbox.
 

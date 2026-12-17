@@ -1505,6 +1505,38 @@ fn format_human(n: usize, suffix_lower: &str, suffix_upper: &str) -> String {
     }
 }
 
+/// Render one coherent run. Missing usage stays visible alongside known tokens.
+fn format_run_metrics(metrics: &loomis_core::RunSnapshot) -> String {
+    if metrics.state != loomis_core::RunState::Idle {
+        let usage = metrics.totals();
+        let tokens = format_human(usage.total as usize, "K", "M");
+        let missing = if usage.missing > 0 { "+?" } else { "" };
+        let retries = if metrics.retries > 1 {
+            format!(" (+{} retries)", metrics.retries)
+        } else if metrics.retries > 0 {
+            format!(" (+{} retry)", metrics.retries)
+        } else {
+            String::new()
+        };
+        let tools = if metrics.tool_calls == 1 {
+            "tool"
+        } else {
+            "tools"
+        };
+        let denied = if metrics.tool_rejections > 0 {
+            format!(" ({} denied)", metrics.tool_rejections)
+        } else {
+            String::new()
+        };
+        format!(
+            "#{} · {} LLM{retries} · {} {tools}{denied} · {tokens}{missing} tok | ",
+            metrics.steps, metrics.llm_calls, metrics.tool_calls
+        )
+    } else {
+        String::new()
+    }
+}
+
 /// Builds the left spans, accent text, and right hint of the status bar.
 fn build_status_content(app: &App) -> (Vec<Span<'static>>, String, String) {
     let base = Style::default().fg(theme::STATUS_FG).bg(theme::STATUS_BG);
@@ -1545,19 +1577,7 @@ fn build_status_content(app: &App) -> (Vec<Span<'static>>, String, String) {
             .unwrap_or_default()
     };
 
-    // Build trace metrics snippet (only shown when a run has started).
-    let trace_part = {
-        let m = &app.trace_store.metrics;
-        if m.run_started.load(std::sync::atomic::Ordering::Relaxed) {
-            let steps = m.steps();
-            let llm = m.llm_calls();
-            let tools = m.tool_calls();
-            let tokens = format_human(m.total_tokens() as usize, "K", "M");
-            format!("#{steps} · {llm} LLM · {tools} tools · {tokens} tok | ")
-        } else {
-            String::new()
-        }
-    };
+    let trace_part = format_run_metrics(&app.run_metrics.snapshot());
 
     let model = truncate_to_width(&app.model, 20);
     left_spans.push(Span::styled(
@@ -1818,6 +1838,26 @@ fn estimate_lines(msg: &ChatMessage, width: u16) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A switch clears the status. Retries and denials have distinct counts.
+    #[test]
+    fn status_distinguishes_retries_rejections_and_unknown_usage() {
+        let mut snapshot = loomis_core::RunSnapshot::default();
+        assert_eq!(format_run_metrics(&snapshot), "");
+        snapshot.state = loomis_core::RunState::Succeeded;
+        snapshot.steps = 2;
+        snapshot.llm_calls = 2;
+        snapshot.retries = 1;
+        snapshot.tool_calls = 1;
+        snapshot.tool_rejections = 2;
+        snapshot.direct.total = 5;
+        snapshot.children.total = 3;
+        snapshot.auxiliary.missing = 1;
+        assert_eq!(
+            format_run_metrics(&snapshot),
+            "#2 · 2 LLM (+1 retry) · 1 tool (2 denied) · 8+? tok | "
+        );
+    }
 
     fn ts() -> String {
         "00:00:00".into()

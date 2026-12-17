@@ -17,8 +17,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use loomis_core::{
-    AgentEvent, CallOrigin, PlanModeState, Runtime, SharedMemory, SkillRegistry, TodoItem,
-    TraceStore, UiState,
+    AgentEvent, CallOrigin, PlanModeState, RunMetrics, Runtime, SharedMemory, SkillRegistry,
+    TodoItem, UiState,
 };
 
 use ratatui::layout::Rect;
@@ -143,8 +143,8 @@ pub struct App {
     pub rendered_chat_lines: Vec<String>,
 
     // ── Observability ──
-    /// Shared trace store — written by [`ObservabilityHook`], read by TUI status bar.
-    pub trace_store: Arc<TraceStore>,
+    /// Confirmed run counters for the frontend.
+    pub run_metrics: Arc<RunMetrics>,
 
     // ── Plan mode ──
     /// Shared plan-mode toggle between TUI and [`PlanModeHook`].
@@ -187,7 +187,7 @@ impl App {
             tool_names,
             subagent_names,
             todos,
-            trace_store,
+            run_metrics,
             plan_mode,
             skill_registry,
             ..
@@ -233,7 +233,7 @@ impl App {
             total_rendered_lines: 0,
             visible_chat_height: 0,
             rendered_chat_lines: Vec::new(),
-            trace_store,
+            run_metrics,
             plan_mode,
             skill_registry,
             runtime,

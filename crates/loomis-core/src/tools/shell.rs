@@ -22,7 +22,6 @@
 //! everything else prompts the user.
 
 use std::path::PathBuf;
-use std::time::Instant;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -109,16 +108,10 @@ impl ShellTool {
             ));
         }
 
-        let command_preview: String = command.chars().take(300).collect();
-
         // ── Command validation ────────────────────────────────────────
         use agent_oxide::sandbox::shell_filter::CommandVerdict;
         if let CommandVerdict::Blocked { reason } = self.filter.classify(&command) {
-            tracing::warn!(
-                command = %command_preview,
-                reason = %reason,
-                "Shell command blocked by sandbox policy"
-            );
+            tracing::warn!("Shell command blocked by sandbox policy");
             return Err(ToolError::Execution(format!(
                 "Command blocked by sandbox policy: {reason}"
             )));
@@ -129,10 +122,8 @@ impl ShellTool {
         // bounded capture, and decode live in the library; the timeout
         // resolves to the sandbox default when the model omits
         // `timeout_secs`, clamped into `1..=max_timeout_secs`.
-        let start = Instant::now();
         let result = self.runner.run(&command, args.timeout_secs).map_err(|e| {
             tracing::error!(
-                command = %command_preview,
                 error = %e,
                 "Failed to spawn shell command"
             );
@@ -144,39 +135,20 @@ impl ShellTool {
         let stderr_clean = result.stderr.trim_end();
         let exit_code = result.exit_code;
 
-        let elapsed_ms = start.elapsed().as_millis();
         match exit_code {
-            Some(0) if stderr_clean.is_empty() => {
-                tracing::info!(
-                    command = %command_preview,
-                    exit_code = 0,
-                    elapsed_ms,
-                    "Shell command completed"
-                );
-            }
+            Some(0) if stderr_clean.is_empty() => {}
             Some(0) => {
                 tracing::warn!(
-                    command = %command_preview,
                     exit_code = 0,
                     stderr_len = stderr_clean.len(),
-                    elapsed_ms,
                     "Shell command completed with stderr output"
                 );
             }
             Some(code) => {
-                tracing::error!(
-                    command = %command_preview,
-                    exit_code = code,
-                    elapsed_ms,
-                    "Shell command failed"
-                );
+                tracing::error!(exit_code = code, "Shell command failed");
             }
             None => {
-                tracing::error!(
-                    command = %command_preview,
-                    elapsed_ms,
-                    "Shell command terminated by signal (likely watchdog timeout)"
-                );
+                tracing::error!("Shell command terminated by signal (likely watchdog timeout)");
             }
         }
 

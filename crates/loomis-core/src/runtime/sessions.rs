@@ -336,7 +336,7 @@ pub(super) async fn drive(
                         Ok(()) => {
                             let snapshot = active.memory().read().map_err(|e| e.to_string())?;
                             restore_tools(inner, &snapshot)?;
-                            inner.trace_store.reset_metrics();
+                            inner.run_metrics.reset();
                             Ok(SessionNotice::Opened(active.session_id().as_str().into()))
                         }
                         Err(error) => Err(error.to_string()),
@@ -372,7 +372,7 @@ pub(super) async fn drive(
                             if *active.session_id() == expected {
                                 let snapshot = active.memory().read().map_err(|e| e.to_string())?;
                                 restore_tools(inner, &snapshot)?;
-                                inner.trace_store.reset_metrics();
+                                inner.run_metrics.reset();
                                 sessions.notify(SessionNotice::Opened(expected.as_str().into()));
                             }
                             if let Err(error) = transition {
@@ -493,6 +493,7 @@ mod tests {
         runtime.run_shell("echo recorded-output".into());
         runtime.clear_conversation();
         assert_ne!(opened(&runtime).await, first);
+        assert!(ui.run_metrics.snapshot().run_id.is_none());
         assert!(hints.push(old.context_id(), "stale").is_err());
         assert!(ui.active_skills.read().unwrap().is_empty());
         assert!(
@@ -530,6 +531,12 @@ mod tests {
             .await
             .unwrap();
         assert!(history.restore_memory().unwrap().is_empty());
+        let shell = crate::RunSnapshot::from_events(history.events().map(|(_, event)| event));
+        assert_eq!(
+            (shell.user_tool_requests, shell.tool_calls, shell.attempts),
+            (1, 1, 0)
+        );
+        assert_eq!(shell.state, crate::RunState::Succeeded);
         assert_eq!(
             history
                 .events()

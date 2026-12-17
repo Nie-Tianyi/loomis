@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use agent_oxide::deepseek::DeepSeekClient;
 use agent_oxide::engine::{Agent, AgentEvent, ResponseRouter};
 use agent_oxide::memory::{Memory, PendingHints, SharedMemory};
-use agent_oxide::observability::TraceStore;
+use agent_oxide::observability::RunMetrics;
 
 use agent_oxide::provider::Role;
 use agent_oxide::sandbox::shell_filter::{CommandVerdict, ShellFilter};
@@ -120,8 +120,8 @@ struct RuntimeInner {
     /// Shared todo list state — written by [`TodoTool`](crate::tools::TodoTool),
     /// read by frontends.
     todos: Arc<RwLock<Vec<TodoItem>>>,
-    /// Shared trace store — written by ObservabilityHook, read by frontends.
-    trace_store: Arc<TraceStore>,
+    /// Confirmed run counters for the frontend.
+    run_metrics: Arc<RunMetrics>,
     /// Shared plan-mode toggle between frontend and PlanModeHook.
     plan_mode: Arc<PlanModeState>,
     /// Directory where approved plans are archived (`.loomis/plan/`).
@@ -151,7 +151,7 @@ pub struct UiState {
     pub subagent_names: Vec<String>,
     pub todos: Arc<RwLock<Vec<TodoItem>>>,
     pub pending_hints: PendingHints,
-    pub trace_store: Arc<TraceStore>,
+    pub run_metrics: Arc<RunMetrics>,
     pub plan_mode: Arc<PlanModeState>,
     pub plan_dir: PathBuf,
     pub skill_registry: Arc<SkillRegistry>,
@@ -222,7 +222,7 @@ impl Runtime {
             response_router,
             pending_hints,
             todos,
-            trace_store,
+            run_metrics,
             plan_mode,
             plan_dir,
             skill_registry,
@@ -247,7 +247,7 @@ impl Runtime {
                 response_router,
                 pending_hints,
                 todos,
-                trace_store,
+                run_metrics,
                 plan_mode,
                 plan_dir,
                 skill_registry,
@@ -316,7 +316,7 @@ impl Runtime {
             subagent_names: self.inner.subagent_names.clone(),
             todos: self.inner.todos.clone(),
             pending_hints: self.inner.pending_hints.clone(),
-            trace_store: self.inner.trace_store.clone(),
+            run_metrics: self.inner.run_metrics.clone(),
             plan_mode: self.inner.plan_mode.clone(),
             plan_dir: self.inner.plan_dir.clone(),
             skill_registry: self.inner.skill_registry.clone(),

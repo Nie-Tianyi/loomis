@@ -5,7 +5,6 @@ mod profile_hook;
 mod system_prompt_hook;
 mod todo_hook;
 
-pub use agent_oxide::observability::ObservabilityHook;
 pub use agent_oxide::sandbox::SandboxHook;
 pub use plan_mode_hook::{PlanModeHook, PlanModeState};
 pub use profile_hook::ProfileHook;
