@@ -2,6 +2,8 @@
 
 mod plan_mode_hook;
 mod profile_hook;
+mod shell_context;
+pub(crate) use shell_context::ShellContextHook;
 mod system_prompt_hook;
 mod todo_hook;
 
@@ -18,7 +20,11 @@ pub use todo_hook::TodoListHook;
 /// Apply one validated proposal to a detached test snapshot.
 #[cfg(test)]
 async fn edit(hook: &impl agent_oxide::AgentHook, memory: &mut agent_oxide::Memory) {
-    if let Some(patch) = hook.context_patch(memory).await.unwrap() {
+    if let Some(patch) = hook
+        .before_llm_call(memory.context_id().as_str(), memory)
+        .await
+        .unwrap()
+    {
         *memory = memory.patched(&patch).unwrap();
     }
 }

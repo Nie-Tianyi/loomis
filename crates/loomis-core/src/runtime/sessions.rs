@@ -36,6 +36,8 @@ pub(crate) struct Sessions {
     pub(crate) store: Arc<JsonlStore>,
     /// Set before waiting for the old run, reset only after it drains.
     pub(crate) stop: watch::Sender<bool>,
+    /// Approved local output waiting for the next model request.
+    pub(crate) shell_context: crate::hooks::ShellContextHook,
     /// Session-management result sender.
     replies: mpsc::UnboundedSender<SessionNotice>,
     /// Nonblocking receiver owned by the frontend.
@@ -50,6 +52,7 @@ impl Sessions {
             directory,
             initial: Vec::new(),
             stop: watch::channel(false).0,
+            shell_context: Default::default(),
             replies,
             notices: Mutex::new(notices),
         }
@@ -205,7 +208,7 @@ async fn load_skill(
     let hook = agent_oxide::skills::SkillHook::new(Arc::new(RwLock::new(proposed.clone())));
     let snapshot = agent.memory().read().map_err(|e| e.to_string())?;
     if let Some(edit) = hook
-        .context_patch(&snapshot)
+        .before_llm_call(agent.session_id().as_str(), &snapshot)
         .await
         .map_err(|e| e.to_string())?
     {
@@ -220,37 +223,30 @@ async fn load_skill(
 
 /// The TUI has already obtained approval. The driver checks hard denials
 /// again and awaits the bounded command before processing a handoff.
-async fn run_shell(
-    inner: &RuntimeInner,
-    agent: &mut Agent<DeepSeekClient>,
-    command: String,
-) -> Result<(), String> {
-    use agent_oxide::provider::{ToolCall, ToolCallFunction, ToolCallKind};
+async fn run_shell(inner: &RuntimeInner, command: String) -> Result<(), String> {
     if let CommandVerdict::Blocked { reason } = inner.shell_filter.classify(&command) {
         return Err(reason);
     }
-    let call = ToolCall {
-        index: 0,
-        id: format!("shell-{}", agent_oxide::events::MessageId::fresh()),
-        kind: ToolCallKind::Function,
-        function: ToolCallFunction {
-            name: "shell".into(),
-            arguments: serde_json::json!({"command":command}).to_string(),
-        },
-    };
+    // These events only update the UI. No model tool is looked up or dispatched.
+    let id = format!("shell-{}", agent_oxide::events::MessageId::fresh());
+    let name = String::from("shell");
+    let _ = inner.agent_tx.send(AgentEvent::ToolCall {
+        id: id.clone(),
+        name: name.clone(),
+        arguments: serde_json::json!({"command":command}).to_string(),
+        origin: crate::CallOrigin::User,
+    });
     let runner = inner.shell_runner.clone();
-    agent
-        .run_user_tool(
-            call,
-            async move {
-                tokio::task::spawn_blocking(move || execute_shell_command(&runner, &command))
-                    .await
-                    .map_err(|e| format!("Shell task interrupted: {e}"))?
-            },
-            &inner.agent_tx,
-        )
+    let input = command.clone();
+    let result = tokio::task::spawn_blocking(move || execute_shell_command(&runner, &input))
         .await
-        .map_err(|e| e.to_string())
+        .unwrap_or_else(|error| Err(format!("Shell task interrupted: {error}")));
+    let queued = inner.sessions.shell_context.record(&command, &result);
+    let _ = inner.agent_tx.send(match result {
+        Ok(output) => AgentEvent::ToolSuccessful { id, name, output },
+        Err(error) => AgentEvent::ToolFailure { id, name, error },
+    });
+    queued.map_err(|error| error.to_string())
 }
 
 /// Own the agent and ensure the final close is awaited even after a driver error.
@@ -349,13 +345,7 @@ pub(super) async fn drive(
                     load_skill(inner, Arc::get_mut(&mut agent).ok_or("active run")?, name).await
                 }
                 RuntimeCommand::RunShell(command) => {
-                    if let Err(error) = run_shell(
-                        inner,
-                        Arc::get_mut(&mut agent).ok_or("active run")?,
-                        command,
-                    )
-                    .await
-                    {
+                    if let Err(error) = run_shell(inner, command).await {
                         sessions.notify(SessionNotice::Error(error));
                     }
                     continue;
@@ -382,6 +372,7 @@ pub(super) async fn drive(
                     let active = Arc::get_mut(&mut agent).ok_or("active run")?;
                     match active.clear_context().await {
                         Ok(()) => {
+                            sessions.shell_context.clear().map_err(|e| e.to_string())?;
                             let snapshot = active.memory().read().map_err(|e| e.to_string())?;
                             SavedTools::read(inner, &snapshot)?.install(inner)?;
                             inner.run_metrics.reset();
@@ -451,6 +442,7 @@ pub(super) async fn drive(
 
                             let transition = active.switch_session(next).await;
                             if *active.session_id() == expected {
+                                sessions.shell_context.clear().map_err(|e| e.to_string())?;
                                 saved.install(inner)?;
                                 inner.run_metrics.reset();
                                 sessions.notify(SessionNotice::Opened(expected.as_str().into()));
@@ -605,7 +597,7 @@ mod tests {
     /// An action queued before a switch must stay in the source session.
     /// No network calls are needed for local skills and direct shell commands.
     #[tokio::test]
-    async fn skills_and_shell_survive_switch_and_clear_preserves_history() {
+    async fn switch_restores_skills_but_discards_unsent_shell_output() {
         let root = tempfile::tempdir().unwrap();
         let runtime = Runtime::build(CoreConfig::new("unused", root.path()))
             .await
@@ -649,10 +641,10 @@ mod tests {
             1
         );
         assert!(
-            restored
+            !restored
                 .messages()
                 .iter()
-                .any(|m| m.role == Role::Tool && m.content.contains("recorded-output"))
+                .any(|m| m.content.contains("recorded-output"))
         );
         assert!(ui.active_skills.read().unwrap().contains_key(&skill));
         runtime.send(RuntimeCommand::ClearContext);
@@ -667,18 +659,7 @@ mod tests {
         let shell = crate::RunSnapshot::from_events(history.events().map(|(_, event)| event));
         assert_eq!(
             (shell.user_tool_requests, shell.tool_calls, shell.attempts),
-            (1, 1, 0)
-        );
-        assert_eq!(shell.state, crate::RunState::Succeeded);
-        assert_eq!(
-            history
-                .events()
-                .filter(|(_, e)| matches!(
-                    e.kind,
-                    agent_oxide::events::EventKind::ToolResult { .. }
-                ))
-                .count(),
-            1
+            (0, 0, 0)
         );
     }
 

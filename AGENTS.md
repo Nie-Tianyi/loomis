@@ -34,9 +34,9 @@ The source stays intact and its SHA-256 identifies duplicates. Show partial
 history for imports. Never replay unresolved tool side effects. Loomis uses
 full plaintext bodies. Masked evaluation archives cannot resume.
 
-Use read-only snapshots and `AgentHook::context_patch` for dynamic prompts.
-Rebuild skill, todo and plan state from the selected context. Queue direct
-tools until the current group is complete, and drain approvals, tool work
+Use read-only snapshots and `AgentHook::before_llm_call` for dynamic prompts.
+Rebuild skill, todo and plan state from the selected context. Queue local
+shell commands until the active run finishes, and drain approvals, tool work
 and terminal commits before a switch. Never write legacy snapshot files.
 Check the sibling Cargo patch with `cargo tree -i agent_oxide` before testing.
 
@@ -112,7 +112,7 @@ loomis/                        # this repo — the application
 │       ├── runtime.rs         # Runtime/RuntimeCommand/UiState + driver task
 │       ├── config.rs          # CoreConfig — build options for Runtime::build
 │       ├── app.rs             # Private assembly (tools + hooks + sandbox wiring)
-│       ├── hooks/             # plan_mode, profile, system_prompt, todo hooks
+│       ├── hooks/             # shell_context, plan_mode, profile, system_prompt, todo hooks
 │       ├── tools/             # read/write/edit/shell/glob/grep/ls/… 12 tools (+ framework SkillTool + subagent tools)
 │       ├── shell_util.rs      # Shared shell output formatting (ShellTool + !command)
 │       └── user_shell.rs      # !command execution via ShellRunner (30s watchdog)
@@ -166,14 +166,14 @@ Key `AgentEvent` variants: `RunStarted`, `Token`/`ReasoningToken`,
   must define an inherent
   `execute_stream(&self, args: ArgsType) -> Result<ProgressStream, ToolError>`.
   JSON Schema is lazily derived from `ArgsType` via `schemars`.
-- **`AgentHook`** (engine): **10** lifecycle callbacks, all default no-ops.
+- **`AgentHook`** (engine): **12** lifecycle callbacks, all default no-ops.
   Naming convention: `on_<event>` = observe only; `before_<action>` = can
-  block by returning `Err`; `after_<action>` = observe result.
-  Callbacks: `on_run_start`, `on_run_finish`, `on_step_start`, `on_llm_start`,
+  block by returning `Err`; `after_llm_call` can edit history after a reply.
+  Callbacks: `on_run_start`, `on_run_finish`, `on_step_start`, `before_llm_call`, `after_llm_call`, `on_llm_retry`,
   `on_llm_end`, `on_llm_error`, `before_tool_call`, `after_tool_call`,
   `on_tool_failed`, `on_tool_rejected`.
-  The engine awaits `on_run_start`, `on_llm_start` and `on_run_finish` in registration order.
-  The async `context_patch` callback follows each model-start notification. The other eight callbacks are synchronous. Release lock guards before awaiting I/O.
+  The engine awaits `on_run_start`, `before_llm_call`, `after_llm_call` and `on_run_finish` in registration order.
+  Both model callbacks can return a context patch. The other eight callbacks are synchronous. Release lock guards before awaiting I/O.
 
 ### AgentBuilder vs EngineContextBuilder
 
@@ -186,7 +186,7 @@ Key `AgentEvent` variants: `RunStarted`, `Token`/`ReasoningToken`,
 
 ### Two-tier compaction (compact module)
 
-Both propose edits through `context_patch`.
+Both propose edits through `before_llm_call`.
 
 1. **MicroCompact** — clears old tool outputs in-place for `read`, `shell`,
    `grep`, `glob`, `edit`, `write`, `ls`, keeping the most recent 15 per
@@ -220,18 +220,19 @@ missing). Shell output is capped at 100 KB.
 
 Hooks run in registration order:
 
-1. `SystemPromptHook` checks the workspace seed after a clear.
-2. `SkillHook` restores named skill instructions.
-3. `PlanModeHook` controls tools and the plan prompt.
-4. `ProfileHook` maintains the workspace profile.
-5. `MicroCompactHook` replaces old tool output revisions.
-6. `MacroCompactHook` summarizes complete groups.
-7. `TodoListHook` refreshes the task list.
-8. `SandboxHook` enforces command policy.
+1. `ShellContextHook` inserts pending local output before the prompt.
+2. `SystemPromptHook` checks the workspace seed after a clear.
+3. `SkillHook` restores named skill instructions.
+4. `PlanModeHook` controls tools and the plan prompt.
+5. `ProfileHook` maintains the workspace profile.
+6. `MicroCompactHook` replaces old tool output revisions.
+7. `MacroCompactHook` summarizes complete groups.
+8. `TodoListHook` refreshes the task list.
+9. `SandboxHook` enforces command policy.
 
 ### Plan Mode
 
-`/plan` toggles read-only mode (`PlanModeHook`, position 3). Allowed: `read`,
+`/plan` toggles read-only mode (`PlanModeHook`, position 4). Allowed: `read`,
 `ls`, `glob`, `grep`, `calculator`, `ask_user_question`, `todo`,
 read-only subagent tools (subagents whose declared tool set is a subset of
 read/ls/glob/grep/calculator), `enter_plan_mode`, `exit_plan_mode`, `write`
@@ -266,7 +267,7 @@ hand-editable) in two tiers:
    verbosity. Merging is conservative — only non-empty fields overwrite.
 
 A `[PROFILE]` System message is injected at the tail of the System block by
-`context_patch` via `Memory::system_patch`
+`before_llm_call` via `Memory::system_patch`
 (remove-then-reinsert, same pattern as SkillHook).
 
 ### Other patterns
@@ -274,10 +275,11 @@ A `[PROFILE]` System message is injected at the tail of the System block by
 - **`ResponseRouter`**: maps `request_id` → `SyncSender<InterventionResponse>`
   so multiple components can await user decisions concurrently; the frontend
   routes responses back through `Runtime::respond_intervention`.
-- **`!command`**: user-typed `!` prefix sends `RuntimeCommand::RunShell`;
-  the driver classifies it via `ShellFilter` and runs it through the
-  library `ShellRunner` (shared output formatting in `shell_util.rs`),
-  then shares the output with the agent via `ToolCall { origin: User }`.
+- **`!command`** The TUI checks approval before sending `RuntimeCommand::RunShell`.
+The driver waits for idle, checks hard denials and runs `ShellRunner` locally.
+`CallOrigin::User` events are display-only. `ShellContextHook` inserts the
+command, status and output as user data before the next prompt. Pending
+output is discarded on clear, session change or exit.
 - **Persistence** uses the session driver described above.
 - **Subagent**: Markdown-defined subagents — `*.md` files (YAML frontmatter +
   body) in `<workspace>/.loomis/subagents/` and `~/.loomis/subagents/`, each

@@ -1685,6 +1685,17 @@ mod tests {
     // ── Bang command tests ──────────────────────────────────────
 
     #[test]
+    fn streaming_bang_command_uses_shell_instead_of_hint() {
+        let mut app = make_app();
+        app.streaming = true;
+        app.input = "!echo hello".into();
+        assert!(
+            matches!(submit_via_enter(&mut app), Some(RuntimeCommand::RunShell(cmd)) if cmd == "echo hello")
+        );
+        assert!(app.streaming);
+    }
+
+    #[test]
     fn test_bang_command_returns_run_shell() {
         let mut app = make_app();
         app.input = "!echo hello".into();

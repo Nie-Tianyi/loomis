@@ -487,6 +487,8 @@ pub(crate) async fn assemble(
     // Changes are confirmed in registration order. Clear eligible outputs
     // before summarizing. The more volatile todo prompt follows compaction.
     let hooks: Vec<Box<dyn agent_oxide::engine::AgentHook>> = vec![
+        // Insert at the pre-input boundary before any prompt edits move it.
+        Box::new(sessions.shell_context.clone()),
         Box::new(system_prompt_hook),
         Box::new(SkillHook::new(active_skills.clone())),
         Box::new(plan_mode_hook),

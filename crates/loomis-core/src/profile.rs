@@ -257,7 +257,7 @@ fn profile_path(workspace_root: &Path) -> PathBuf {
 }
 
 /// Build the `[PROFILE]` System message injected by
-/// [`ProfileHook::context_patch`](crate::hooks::ProfileHook).
+/// [`ProfileHook::before_llm_call`](crate::hooks::ProfileHook).
 ///
 /// The message is intentionally compact (a few hundred characters)
 /// and only includes fields that help the LLM personalise its

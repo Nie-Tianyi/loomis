@@ -17,9 +17,9 @@ The source stays intact and its SHA-256 identifies duplicates. Show partial
 history for imports. Never replay unresolved tool side effects. Loomis uses
 full plaintext bodies. Masked evaluation archives cannot resume.
 
-Use read-only snapshots and `AgentHook::context_patch` for dynamic prompts.
-Rebuild skill, todo and plan state from the selected context. Queue direct
-tools until the current group is complete, and drain approvals, tool work
+Use read-only snapshots and `AgentHook::before_llm_call` for dynamic prompts.
+Rebuild skill, todo and plan state from the selected context. Queue local
+shell commands until the active run finishes, and drain approvals, tool work
 and terminal commits before a switch. Never write legacy snapshot files.
 Check the sibling Cargo patch with `cargo tree -i agent_oxide` before testing.
 
@@ -85,7 +85,7 @@ loomis/                        # this repo — the application
 │       ├── runtime.rs         # Runtime/RuntimeCommand/UiState + driver task
 │       ├── config.rs          # CoreConfig — build options for Runtime::build
 │       ├── app.rs             # Private assembly (tools + hooks + sandbox wiring)
-│       ├── hooks/             # plan_mode, profile, system_prompt, todo hooks
+│       ├── hooks/             # shell_context, plan_mode, profile, system_prompt, todo hooks
 │       ├── tools/             # read/write/edit/shell/glob/grep/ls/… 12 tools (+ framework SkillTool + subagent tools)
 │       ├── shell_util.rs      # Shared shell output formatting (ShellTool + !command)
 │       └── user_shell.rs      # !command execution via ShellRunner (30s watchdog)
@@ -137,20 +137,22 @@ Generates `Tool` trait impl — the struct must define an inherent
 `execute_stream(&self, args: ArgsType) -> Result<ProgressStream, ToolError>`.
 JSON Schema is lazily generated from `ArgsType` via `schemars`.
 
-### `AgentHook` trait — 10 lifecycle callbacks
+### `AgentHook` trait — 12 lifecycle callbacks
 All have default no-ops. Naming convention:
 
 | Prefix | Meaning |
 | --- | --- |
 | `on_<event>` | Pure notification — cannot intervene |
 | `before_<action>` | Can intervene — return `Err` to block |
-| `after_<action>` | Observe result — cannot intervene |
+| `after_<action>` | Observe results or edit history after a model reply |
 
 Callbacks (all receive `session_id: &str`):
 - `on_run_start(&str, user_input: &str, memory: &SharedMemory)`
 - `on_run_finish(&str, outcome: &RunOutcome, memory: &SharedMemory)`
 - `on_step_start(&str, step: usize, max_steps: usize)`
-- `on_llm_start(&str, memory: &SharedMemory)`
+- `before_llm_call(&str, memory: &Memory)`
+- `after_llm_call(&str, response: &Message, memory: &Memory)`
+- `on_llm_retry(&str, attempt: usize)`
 - `on_llm_end(&str, response: &Message)`
 - `on_llm_error(&str, error: &ProviderError, attempt: usize, will_retry: bool)`
 - `before_tool_call(&str, tool_call: &ToolCall) -> Result<(), AgentError>`
@@ -158,8 +160,8 @@ Callbacks (all receive `session_id: &str`):
 - `on_tool_failed(&str, tool_call: &ToolCall, error: &str)`
 - `on_tool_rejected(&str, tool_call: &ToolCall, error: &str)`
 
-The engine awaits `on_run_start`, `on_llm_start` and `on_run_finish` in registration order.
-The async `context_patch` callback follows each model-start notification. The other eight callbacks are synchronous. Release lock guards before awaiting I/O. The agent loop runs in a dedicated tokio task (the
+The engine awaits `on_run_start`, `before_llm_call`, `after_llm_call` and `on_run_finish` in registration order.
+Both model callbacks can return a context patch. The other eight callbacks are synchronous. Release lock guards before awaiting I/O. The agent loop runs in a dedicated tokio task (the
 `loomis_core` driver), separate from the TUI thread.
 
 ### `AgentEvent` stream
@@ -193,10 +195,10 @@ user `!command` invocations.
 
 ### Two-tier compaction (compact module)
 
-1. **MicroCompact** — `context_patch` replaces old tool outputs from
+1. **MicroCompact** — `before_llm_call` replaces old tool outputs from
    high-volume tools (`read`, `shell`, `grep`, `glob`, `edit`, `write`, `ls`)
    in-place, keeping the most recent N intact (default 15).
-2. **MacroCompact** — `context_patch` checks `prompt_tokens` from the last
+2. **MacroCompact** — `before_llm_call` checks `prompt_tokens` from the last
    `Usage` against a token threshold (default 1,000,000 tokens); when over,
    snapshots old non-System messages (keeping last N), calls a compact model
    for summarisation using `.await`, inserts summary as System message.
@@ -222,7 +224,7 @@ and auxiliary usage once. `+?` indicates missing usage. The engine sends
 confirmed events to `TracingObserver` separately for structured logging.
 
 ### Plan Mode (read-only research & planning)
-Toggled via `/plan`. `PlanModeHook` runs at position 3 (after `SkillHook`) —
+Toggled via `/plan`. `PlanModeHook` runs at position 4 (after `SkillHook`) —
 `before_tool_call` blocks write/edit/shell (except `.loomis/plan.md`).
 Allowed tools: `read`,
 `ls`, `glob`, `grep`, `calculator`, `ask_user_question`, `todo`, read-only
@@ -288,8 +290,9 @@ conservative — only non-empty synthesis fields overwrite existing values.
 (`.loomis/subagents/*.md`, definition name = tool name; default seed:
 `investigator`)
 
-### Concrete hooks (7 loomis-core + framework hooks)
+### Concrete hooks (9 total)
 
+`ShellContextHook` (pending local command results),
 `SystemPromptHook` (seed prompts with tool list + skill list + subagent list + env context + project rules),
 `PlanModeHook` (tool restriction),
 `TodoListHook` (sync todo state),
@@ -298,7 +301,7 @@ conservative — only non-empty synthesis fields overwrite existing values.
 framework hooks: `SkillHook` (skills, syncs active skills to `[SKILL]`
 System messages), `MicroCompactHook` + `MacroCompactHook<C>` (compact
 module).
-Registration order in loomis-core's assembly: system_prompt →
+Registration order in loomis-core's assembly: shell_context → system_prompt →
 skill → plan_mode → profile → micro_compact → macro_compact →
 todo_list → sandbox.
 
@@ -319,9 +322,11 @@ agent_rx ←────── AgentEvent ─────── agent_tx
 `/resume [UUID]`, `/import <file.json>`, `/threads`, `/stats`, `/tools`, `/help`, `/skill <name>`,
 `/init`. Session operations go through the Runtime command channel.
 
-**Bang prefix**: `!command` — sends `RuntimeCommand::RunShell`; the driver
-runs the shell and shares output with the agent via
-`ToolCall { origin: User }`.
+**`!command`** The TUI checks approval before sending `RuntimeCommand::RunShell`.
+The driver waits for idle, checks hard denials and runs `ShellRunner` locally.
+`CallOrigin::User` events are display-only. `ShellContextHook` inserts the
+command, status and output as user data before the next prompt. Pending
+output is discarded on clear, session change or exit.
 
 ### `ResponseRouter`
 Maps `request_id` → `SyncSender<InterventionResponse>`. Multiple components

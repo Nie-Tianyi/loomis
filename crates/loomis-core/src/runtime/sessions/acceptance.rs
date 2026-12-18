@@ -396,8 +396,8 @@ async fn failed_commit_reaches_ui_and_shutdown() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-/// A direct user tool owns its writer until its result is paired. Cancellation
-/// and shutdown queued behind it must not drop the result or create a new run.
+/// Shutdown must deliver the local shell result to the UI. Cancellation
+/// and shutdown queued behind it must not create a new run.
 #[tokio::test]
 async fn shutdown_drains_the_original_user_command() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
@@ -413,7 +413,10 @@ async fn shutdown_drains_the_original_user_command() -> Result<(), Box<dyn std::
     let history = load_trajectory(&store, id.parse()?).await?;
     assert!(history.unfinished_runs().is_empty());
     assert!(
-        history
+        matches!(events.try_recv()?, AgentEvent::ToolSuccessful {output, ..} if output.contains("final-user-output"))
+    );
+    assert!(
+        !history
             .restore_memory()?
             .messages()
             .iter()
@@ -423,9 +426,69 @@ async fn shutdown_drains_the_original_user_command() -> Result<(), Box<dyn std::
     assert_eq!(
         history
             .events()
-            .filter(|(_, event)| matches!(event.kind, EventKind::RunFinished { succeeded: true }))
+            .filter(|(_, event)| matches!(event.kind, EventKind::RunStarted))
             .count(),
-        1
+        0
+    );
+    Ok(())
+}
+
+/// Inspect two requests and replay to catch duplicate injection and stale results.
+#[tokio::test]
+async fn shell_output_precedes_prompt_once_without_tool_history()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut config = CoreConfig::new("fixture", root.path());
+    config.test_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    let runtime = Runtime::build(config).await?;
+    let mut events = runtime.spawn();
+    super::tests::opened(&runtime).await;
+    runtime.run_shell("echo discarded-before-switch".into());
+    runtime.clear_conversation();
+    let id = super::tests::opened(&runtime).await;
+    runtime.run_shell("echo discarded-before-clear".into());
+    runtime.send(RuntimeCommand::ClearContext);
+    assert_eq!(super::tests::opened(&runtime).await, id);
+    runtime.run_shell("echo local-result".into());
+    runtime.run_shell("exit 7".into());
+    for prompt in ["explain", "continue"] {
+        runtime.run_agent(prompt.into());
+        let reply = response(json!({"content":"done"}), "stop", false);
+        let (completed, request) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(done(&mut events), exchange(&listener, "200 OK", reply))
+        })
+        .await?;
+        completed?;
+        let request = request?;
+        let messages = request["messages"].as_array().ok_or("missing messages")?;
+        assert!(!request.to_string().contains("discarded-before"));
+        assert!(messages.iter().all(|m| m["role"] != "tool"));
+        let users: Vec<_> = messages.iter().filter(|m| m["role"] == "user").collect();
+        assert_eq!(users.len(), if prompt == "explain" { 3 } else { 4 });
+        assert!(
+            users[0]["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("local-result"))
+        );
+        assert!(
+            users[1]["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("failure"))
+        );
+        assert_eq!(users[2]["content"], "explain");
+    }
+    runtime.shutdown_and_wait().await?;
+    let store = JsonlStore::new(root.path().join(".loomis/threads"));
+    let history = load_trajectory(&store, id.parse()?).await?;
+    assert_eq!(
+        history
+            .restore_memory()?
+            .messages()
+            .iter()
+            .filter(|m| m.role == Role::User && m.content.starts_with("[Local shell]"))
+            .count(),
+        2
     );
     Ok(())
 }

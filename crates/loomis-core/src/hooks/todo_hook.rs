@@ -1,6 +1,6 @@
 //! Hook that maintains a `[TODO]` System message in memory.
 //!
-//! Fires in [`context_patch`](agent_oxide::engine::AgentHook::context_patch), which runs
+//! Fires in [`before_llm_call`](agent_oxide::engine::AgentHook::before_llm_call), which runs
 //! **after** all tool results have been written to memory.  This avoids the
 //! API message-ordering constraint: an assistant message with `tool_calls`
 //! must be immediately followed by tool-result messages — a System message
@@ -27,7 +27,7 @@ use crate::tools::{TODO_MARKER, TodoItem};
 /// message content from the current state, so it's safe across `/new`,
 /// thread resume, and compaction.
 pub struct TodoListHook {
-    /// Shared todo list — read every `context_patch`.
+    /// Shared todo list — read every `before_llm_call`.
     state: Arc<RwLock<Vec<TodoItem>>>,
 }
 
@@ -45,8 +45,9 @@ impl AgentHook for TodoListHook {
     /// the next LLM call — all tool results from the previous step are
     /// already committed to memory, so inserting a System message here does
     /// not violate any API ordering constraint.
-    async fn context_patch(
+    async fn before_llm_call(
         &self,
+        _session_id: &str,
         mem: &agent_oxide::Memory,
     ) -> Result<Option<agent_oxide::memory::ContextPatch>, agent_oxide::AgentError> {
         let state = self

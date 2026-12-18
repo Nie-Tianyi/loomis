@@ -2,7 +2,7 @@
 //!
 //! When plan mode is active (toggled via a frontend's `/plan` command), this hook:
 //!
-//! 1. **Injects** a `[PLAN_MODE]` System message via `context_patch` so the
+//! 1. **Injects** a `[PLAN_MODE]` System message via `before_llm_call` so the
 //!    LLM knows it is in read-only research-and-planning mode.
 //! 2. **Blocks** write/edit/shell tools via `before_tool_call`, with one
 //!    exception: `write` to the designated plan file is allowed.
@@ -27,7 +27,7 @@ use agent_oxide::subagent::SubagentRegistry;
 /// Shared plan-mode toggle between a frontend and [`PlanModeHook`].
 ///
 /// The frontend writes `active` when the user toggles `/plan`; the hook reads
-/// it on every `before_tool_call` and `context_patch`.
+/// it on every `before_tool_call` and `before_llm_call`.
 pub struct PlanModeState {
     /// Whether plan mode is currently active.
     pub active: AtomicBool,
@@ -262,8 +262,9 @@ impl AgentHook for PlanModeHook {
 
     /// Keep one plan instruction while active and retire it when inactive.
     /// Unchanged instructions produce no event.
-    async fn context_patch(
+    async fn before_llm_call(
         &self,
+        _session_id: &str,
         mem: &agent_oxide::Memory,
     ) -> Result<Option<agent_oxide::memory::ContextPatch>, agent_oxide::AgentError> {
         let mut contents = Vec::new();

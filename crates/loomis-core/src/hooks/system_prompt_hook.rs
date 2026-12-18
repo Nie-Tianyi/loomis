@@ -21,7 +21,7 @@ use agent_oxide::subagent::SubagentRegistry;
 /// Marker prefix that identifies core system prompt messages.
 ///
 /// Used for content-based dedup (replaces the previous `AtomicBool` guard —
-/// see [`SystemPromptHook::context_patch`]) and for selective preservation
+/// see [`SystemPromptHook::before_llm_call`]) and for selective preservation
 /// across `/new` in frontends.  Follows the same convention as `[SKILL]`,
 /// `[PROFILE]`, `[TODO]`, and `[PLAN_MODE]`.
 pub(crate) const SYSPROMPT_MARKER: &str = "[SYSPROMPT]";
@@ -34,7 +34,7 @@ const PROJECT_RULES_FILES: &[&str] = &["LOOMIS.md", "AGENTS.md", "CLAUDE.md"];
 
 // ── SystemPromptHook ─────────────────────────────────────────────────────────────
 
-/// Seeds the three initial system messages on `context_patch`.
+/// Seeds the three initial system messages on `before_llm_call`.
 ///
 /// Deduplication is content-based: if any `[SYSPROMPT]` message is already
 /// present in memory (survived `/new`, or was loaded from a saved
@@ -104,8 +104,9 @@ impl SystemPromptHook {
 
 #[agent_oxide::async_trait]
 impl AgentHook for SystemPromptHook {
-    async fn context_patch(
+    async fn before_llm_call(
         &self,
+        _session_id: &str,
         mem: &agent_oxide::Memory,
     ) -> Result<Option<agent_oxide::memory::ContextPatch>, agent_oxide::AgentError> {
         if mem
@@ -406,7 +407,7 @@ mod tests {
             .collect();
         assert_eq!(
             before, after,
-            "context_patch must be a no-op when [SYSPROMPT] is already present"
+            "before_llm_call must be a no-op when [SYSPROMPT] is already present"
         );
     }
 
@@ -439,7 +440,7 @@ mod tests {
             .count();
         assert_eq!(
             sysprompt_count, first_count,
-            "repeated context_patch must not add more system prompts"
+            "repeated before_llm_call must not add more system prompts"
         );
     }
 }

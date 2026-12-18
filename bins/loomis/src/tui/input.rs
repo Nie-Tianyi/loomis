@@ -187,7 +187,8 @@ impl App {
                 self.draft_input.clear();
 
                 // ── Inject mode: agent is running ──────────────────
-                if self.streaming {
+                let is_shell = raw_input.starts_with('!') && !raw_input.starts_with("!!");
+                if self.streaming && !is_shell {
                     {
                         // Queue the hint through the runtime instead of
                         // pushing directly to memory — avoids inserting a
@@ -209,7 +210,7 @@ impl App {
                 }
 
                 // Check for bang commands (!command — execute asynchronously)
-                if raw_input.starts_with('!') && !raw_input.starts_with("!!") {
+                if is_shell {
                     let command = raw_input[1..].trim().to_string();
                     self.input.clear();
                     self.input_cursor = 0;

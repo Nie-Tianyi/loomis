@@ -176,8 +176,9 @@ impl<C: LLMClient> AgentHook for ProfileHook<C> {
     ///
     /// Refresh the profile after all previous tool results are confirmed.
     /// A new block follows the static prompt to preserve the cache prefix.
-    async fn context_patch(
+    async fn before_llm_call(
         &self,
+        _session_id: &str,
         mem: &agent_oxide::Memory,
     ) -> Result<Option<agent_oxide::memory::ContextPatch>, agent_oxide::AgentError> {
         let store = self
@@ -469,7 +470,7 @@ mod tests {
 
         assert!(
             profile_msg.is_some(),
-            "expected [PROFILE] System message after context_patch"
+            "expected [PROFILE] System message after before_llm_call"
         );
         let content = &profile_msg.unwrap().content;
         assert!(
