@@ -71,8 +71,6 @@ pub enum RuntimeCommand {
     ListSessions,
     /// Switch to a saved session by canonical UUID.
     OpenSession(String),
-    /// Import a single legacy file name from the session directory.
-    ImportLegacy(String),
     /// Signal the driver task to exit.
     Shutdown,
 }

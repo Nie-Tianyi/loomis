@@ -197,7 +197,7 @@ async fn turn(root: &Path, existing: Option<String>) -> Result<String, Box<dyn s
                     .collect();
                 let through = batches.last().ok_or("empty prefix")?.receipt().last;
                 let context = Trajectory { through, batches }.restore_memory()?;
-                assert_eq!(Some(context.version()), *context_version);
+                assert_eq!(context.version(), *context_version);
                 assert_eq!(
                     serde_json::to_value(context.messages())?,
                     requests[dispatch]["messages"]

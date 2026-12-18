@@ -28,8 +28,6 @@ pub enum SessionNotice {
 
 /// Controls shared with the context during explicit integration runs.
 pub(crate) struct Sessions {
-    /// Only the configured directory may supply a legacy file.
-    directory: PathBuf,
     /// Fresh workspace instructions for /new, independent of startup restore.
     pub(crate) initial: Vec<agent_oxide::Message>,
     /// Session namespace selected by configuration.
@@ -48,8 +46,7 @@ impl Sessions {
     pub(super) fn new(directory: PathBuf) -> Self {
         let (replies, notices) = mpsc::unbounded_channel();
         Self {
-            store: Arc::new(JsonlStore::new(&directory)),
-            directory,
+            store: Arc::new(JsonlStore::new(directory)),
             initial: Vec::new(),
             stop: watch::channel(false).0,
             shell_context: Default::default(),
@@ -85,12 +82,6 @@ impl Sessions {
                 .map_err(|error| error.to_string())?;
             for metadata in page.sessions {
                 let title = match metadata.origin {
-                    agent_oxide::persistence::HistoryOrigin::LegacyJson { source, .. } => {
-                        Some(format!(
-                            "{} (imported, partial history)",
-                            metadata.title.unwrap_or(source)
-                        ))
-                    }
                     agent_oxide::persistence::HistoryOrigin::Masked => continue,
                     agent_oxide::persistence::HistoryOrigin::Native => metadata.title,
                 };
@@ -125,7 +116,7 @@ async fn drain(
 }
 
 /// Parse saved prompts before handing off the current session. A malformed
-/// imported todo block must leave the old session and its UI state usable.
+/// saved todo block must leave the old session and its UI state usable.
 struct SavedTools {
     /// Restored task list.
     todos: Vec<TodoItem>,
@@ -136,8 +127,8 @@ struct SavedTools {
 }
 
 impl SavedTools {
-    /// Resolve anonymous legacy skills only when their exact body still exists.
-    fn read(inner: &RuntimeInner, snapshot: &Memory) -> Result<Self, String> {
+    /// Restore named skills and task state from the saved system messages.
+    fn read(snapshot: &Memory) -> Result<Self, String> {
         let mut todos = Vec::new();
         let mut active = std::collections::HashMap::new();
         let mut plan = false;
@@ -153,14 +144,6 @@ impl SavedTools {
             }
             if let Some((name, content)) = agent_oxide::skills::SkillHook::saved_skill(msg) {
                 active.insert(name, content.to_owned());
-            } else if let Some(body) = msg.content.strip_prefix("[SKILL]\n\n")
-                && let Some(skill) = inner
-                    .skill_registry
-                    .list()
-                    .iter()
-                    .find(|skill| skill.content == body)
-            {
-                active.insert(skill.name.clone(), body.into());
             }
         }
         Ok(Self {
@@ -260,7 +243,7 @@ pub(super) async fn drive(
     let mut current: Option<JoinHandle<()>> = None;
     let driving: Result<(), String> = async {
         let snapshot = agent.memory().read().map_err(|error| error.to_string())?;
-        SavedTools::read(inner, &snapshot)?.install(inner)?;
+        SavedTools::read(&snapshot)?.install(inner)?;
         drop(snapshot);
         sessions.notify(SessionNotice::Opened(agent.session_id().as_str().into()));
         // Accept approvals while a run owns the context. Defer external edits
@@ -299,7 +282,6 @@ pub(super) async fn drive(
                     | RuntimeCommand::CancelGeneration
                     | RuntimeCommand::ClearContext
                     | RuntimeCommand::ClearConversation
-                    | RuntimeCommand::ImportLegacy(_)
                     | RuntimeCommand::OpenSession(_)
                     | RuntimeCommand::RunAgent(_)
             ) {
@@ -374,31 +356,15 @@ pub(super) async fn drive(
                         Ok(()) => {
                             sessions.shell_context.clear().map_err(|e| e.to_string())?;
                             let snapshot = active.memory().read().map_err(|e| e.to_string())?;
-                            SavedTools::read(inner, &snapshot)?.install(inner)?;
+                            SavedTools::read(&snapshot)?.install(inner)?;
                             inner.run_metrics.reset();
                             Ok(SessionNotice::Opened(active.session_id().as_str().into()))
                         }
                         Err(error) => Err(error.to_string()),
                     }
                 }
-                RuntimeCommand::ClearConversation
-                | RuntimeCommand::OpenSession(_)
-                | RuntimeCommand::ImportLegacy(_) => {
+                RuntimeCommand::ClearConversation | RuntimeCommand::OpenSession(_) => {
                     let next = match command {
-                        RuntimeCommand::ImportLegacy(name) => {
-                            // Reject path components and Windows alternate streams.
-                            if name.contains(['/', '\\', ':']) || !name.ends_with(".json") {
-                                sessions.notify(SessionNotice::Error(
-                                    "Expected a .json file name in the session directory".into(),
-                                ));
-                                continue;
-                            }
-                            agent_oxide::persistence::import_legacy_json(
-                                sessions.store.clone(),
-                                sessions.directory.join(name),
-                            )
-                            .await
-                        }
                         RuntimeCommand::OpenSession(value) => {
                             let Ok(id) = value.parse::<SessionId>() else {
                                 sessions
@@ -420,13 +386,9 @@ pub(super) async fn drive(
                         }
                     };
                     match next {
-                        Err(agent_oxide::persistence::StoreError::Exists(id)) => Err(format!(
-                            "Snapshot already imported. Use /resume {}",
-                            id.as_str()
-                        )),
                         Err(error) => Err(error.to_string()),
                         Ok(next) => {
-                            let saved = match SavedTools::read(inner, next.memory()) {
+                            let saved = match SavedTools::read(next.memory()) {
                                 Ok(saved) => saved,
                                 Err(error) => {
                                     sessions.notify(SessionNotice::Error(error));
@@ -490,35 +452,6 @@ mod tests {
             SessionNotice::Opened(id) => id,
             other => panic!("{other:?}"),
         }
-    }
-
-    /// Only trust files explicitly selected inside the configured directory.
-    #[tokio::test]
-    async fn legacy_import_rejects_traversal_and_does_not_duplicate_files()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let runtime = Runtime::build(CoreConfig::new("unused", root.path())).await?;
-        let _events = runtime.spawn();
-        let first = opened(&runtime).await;
-        let directory = root.path().join(".loomis/threads");
-        let path = directory.join("old.json");
-        let source = r#"{"version":1,"saved_at":"2025-10-11","messages":[{"role":"user","content":"old input"}]}"#;
-        std::fs::write(&path, source)?;
-        runtime.send(RuntimeCommand::ImportLegacy("../old.json".into()));
-        assert!(matches!(receive(&runtime).await, SessionNotice::Error(_)));
-        runtime.send(RuntimeCommand::ImportLegacy("old.json".into()));
-        let imported = opened(&runtime).await;
-        assert_ne!(first, imported);
-        assert_eq!(
-            runtime.ui().memory.read()?.messages()[0].content,
-            "old input"
-        );
-        runtime.send(RuntimeCommand::ImportLegacy("old.json".into()));
-        assert!(matches!(receive(&runtime).await, SessionNotice::Error(_)));
-        runtime.shutdown_and_wait().await?;
-        assert_eq!(std::fs::read_to_string(path)?, source);
-        assert_eq!(std::fs::read_dir(directory)?.count(), 3);
-        Ok(())
     }
 
     /// Application-specific metadata can be invalid even in a structurally
@@ -657,10 +590,7 @@ mod tests {
             .unwrap();
         assert!(history.restore_memory().unwrap().is_empty());
         let shell = crate::RunSnapshot::from_events(history.events().map(|(_, event)| event));
-        assert_eq!(
-            (shell.user_tool_requests, shell.tool_calls, shell.attempts),
-            (0, 0, 0)
-        );
+        assert_eq!((shell.tool_calls, shell.attempts), (0, 0));
     }
 
     /// Use a private workspace to verify both shutdown and a fresh driver.

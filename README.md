@@ -109,7 +109,6 @@ cargo run -p loomis --release
 | `/rename <标题>` | 只修改会话标题 |
 | `/clear` | 清空当前上下文，保留会话 ID 和执行历史 |
 | `/resume [UUID]` | 恢复历史对话（弹窗选择） |
-| `/import <文件名.json>` | 导入会话目录中的可信旧快照并切换到新会话 |
 | `/threads` | 列出所有已保存的对话 |
 | `/stats` | 查看对话统计 |
 | `/tools` | 列出可用工具 |
@@ -121,7 +120,6 @@ cargo run -p loomis --release
 
 用 `loomis --resume <UUID>` 直接恢复会话，启动时不会额外创建空会话。运行中可用 `/resume` 选择，或输入 `/resume <UUID>`。标题可以重名。
 
-旧版迁移时，把可信的 v1 JSON 快照放在 `.loomis/threads`，输入 `/import old.json`。只接受文件名，源文件保持不变。相同字节重复导入会显示已有 UUID。导入只保留快照中的上下文，历史列表会标记为不完整。旧技能块只有在内容与本地技能完全相同时才能恢复关联。不会自动导入 Markdown。
 
 会话文件包含明文消息和工具结果，请保护工作区。硬中断可能没有终态。若工具执行意图已写入但没有结果，先人工核对实际副作用，Loomis 不会自动重做。
 

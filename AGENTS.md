@@ -29,9 +29,7 @@ save, skill, list and switch outcomes. `/save` waits for prior writes.
 `/rename` changes metadata. `/clear` retires the active context while keeping
 history. `/new` creates a separate session. `/resume` accepts a UUID.
 Start directly with `loomis --resume <UUID>` or `CoreConfig::resume`.
-Use `/import old.json` for a trusted v1 snapshot in the session directory.
-The source stays intact and its SHA-256 identifies duplicates. Show partial
-history for imports. Never replay unresolved tool side effects. Loomis uses
+Never replay unresolved tool side effects. Loomis uses
 full plaintext bodies. Masked evaluation archives cannot resume.
 
 Use read-only snapshots and `AgentHook::before_llm_call` for dynamic prompts.
