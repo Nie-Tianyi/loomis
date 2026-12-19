@@ -1056,9 +1056,26 @@ impl App {
                 }
                 self.selection = None;
                 self.pending_shell_confirm = None;
+                // Only the initial open can reuse the startup banner. Later
+                // switches need their session confirmation even when empty.
+                let startup_banner = if self.conversation_title.is_none()
+                    && matches!(self.messages.as_slice(), [ChatMessage::Welcome { .. }])
+                {
+                    self.messages.pop()
+                } else {
+                    None
+                };
                 self.conversation_title = Some(id.clone());
                 self.last_submitted_input = None;
                 self.rebuild_messages_from_memory();
+                // System prompts are hidden. A resumed transcript with visible
+                // history takes precedence over the display-only banner.
+                if self.messages.is_empty()
+                    && let Some(banner) = startup_banner
+                {
+                    self.messages.push(banner);
+                    return;
+                }
                 self.messages.insert(
                     0,
                     ChatMessage::System {

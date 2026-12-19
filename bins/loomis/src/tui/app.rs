@@ -1007,6 +1007,25 @@ mod tests {
         assert!(app.should_quit);
     }
 
+    /// Simulate the driver's first notice and a subsequent empty session
+    /// switch. Only startup should show the configured model and workspace.
+    #[test]
+    fn empty_startup_keeps_welcome_until_session_switch() {
+        let mut app = make_app();
+        app.apply_session_notice(loomis_core::SessionNotice::Opened("first".into()));
+        assert!(matches!(
+            app.messages.as_slice(),
+            [ChatMessage::Welcome { model, workspace }]
+                if model == "test-model" && workspace == &test_workspace().display().to_string()
+        ));
+
+        app.apply_session_notice(loomis_core::SessionNotice::Opened("second".into()));
+        assert!(matches!(
+            app.messages.as_slice(),
+            [ChatMessage::System { content, .. }] if content.contains("second")
+        ));
+    }
+
     #[test]
     fn test_slash_new_returns_clear_command() {
         let mut app = make_app();
