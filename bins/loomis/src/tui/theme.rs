@@ -31,8 +31,6 @@ pub const TEXT_SECONDARY: Color = Color::DarkGray;
 pub const TEXT_DIM: Color = Color::Rgb(180, 190, 200);
 /// Tool output preview text (brighter than secondary, dimmer than primary).
 pub const TEXT_OUTPUT: Color = Color::Gray;
-/// Cursor foreground when the cursor is rendered as an inverted block.
-pub const CURSOR_FG: Color = Color::Black;
 
 // ── Status Bar ──────────────────────────────────────────────────────────────────
 

@@ -777,6 +777,50 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use loomis_core::RuntimeCommand;
 
+    /// Replay mixed-width edits through the real key handler and incremental
+    /// renderer. Only the terminal cursor should mark the insertion point.
+    #[test]
+    fn mixed_width_deletions_leave_no_cursor_background() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use ratatui::{Terminal, backend::TestBackend, layout::Position, style::Color};
+
+        // Keep one terminal across frames so each deletion uses the previous diff.
+        let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+        let mut app = make_app();
+        app.input = "J中a文b".into();
+        app.input_cursor = app.input.len();
+        terminal.draw(|frame| crate::tui::ui::draw(frame, &mut app))?;
+
+        // Column three follows the border and prompt. Wide glyphs use two cells.
+        for (key, expected, column) in [
+            (KeyCode::Backspace, "J中a文", 9),
+            (KeyCode::Backspace, "J中a", 7),
+            (KeyCode::Left, "J中a", 6),
+            (KeyCode::Backspace, "Ja", 4),
+            (KeyCode::Delete, "J", 4),
+            (KeyCode::Char('界'), "J界", 6),
+            (KeyCode::Left, "J界", 4),
+            (KeyCode::Delete, "J", 4),
+            (KeyCode::Backspace, "", 3),
+        ] {
+            assert!(
+                app.handle_key(KeyEvent::new(key, KeyModifiers::NONE))
+                    .is_none()
+            );
+            assert_eq!(app.input, expected);
+            terminal.draw(|frame| crate::tui::ui::draw(frame, &mut app))?;
+            assert_eq!(terminal.get_cursor_position()?, Position::new(column, 19));
+            let buffer = terminal.backend().buffer();
+            for x in 3..12 {
+                assert_eq!(buffer[(x, 19)].bg, Color::Reset, "{expected:?} at {x}");
+                if x >= 3 + unicode_width::UnicodeWidthStr::width(expected) as u16 {
+                    assert_eq!(buffer[(x, 19)].symbol(), " ");
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn ts() -> String {
         "00:00:00".into()
     }

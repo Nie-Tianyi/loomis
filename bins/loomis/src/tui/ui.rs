@@ -1001,23 +1001,6 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) {
         .title(title)
         .border_style(style);
 
-    let cursor_style = if app.streaming {
-        Style::default()
-            .bg(theme::TEXT_SECONDARY)
-            .fg(theme::TEXT_PRIMARY)
-    } else {
-        Style::default()
-            .bg(theme::TEXT_PRIMARY)
-            .fg(theme::CURSOR_FG)
-    };
-
-    let display_lines = build_input_lines(
-        &app.input,
-        app.input_cursor,
-        cursor_style,
-        area.width.saturating_sub(2).max(1),
-    );
-
     // Show a hint when the input is empty
     let lines: Vec<Line<'_>> = if app.pending_shell_confirm.is_some() {
         vec![
@@ -1064,7 +1047,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) {
             )),
         ]
     } else {
-        display_lines
+        build_input_lines(&app.input, area.width.saturating_sub(2))
     };
 
     // Clear residual characters from previous frame before rendering.
@@ -1095,111 +1078,24 @@ fn prefix_span() -> Span<'static> {
 /// Each `\n`-separated logical line becomes one or more visual rows: the
 /// first row carries the `"> "` prompt prefix (leaving `width - 2` columns
 /// of text), continuation rows start at the left edge and fill `width`.
-/// The cursor character is highlighted on its row; a cursor at the end of
-/// a row shows as a highlighted trailing space.
-fn build_input_lines(input: &str, cursor: usize, cursor_style: Style, width: u16) -> Vec<Line<'_>> {
-    let w = (width as usize).max(1);
-    let first_cap = w.saturating_sub(2).max(1);
-    let mut lines: Vec<Line<'_>> = Vec::new();
+/// Leave cursor rendering to the terminal. Painting a second cursor into
+/// text cells can leave white backgrounds behind during wide-glyph edits.
+fn build_input_lines(input: &str, width: u16) -> Vec<Line<'_>> {
+    let columns = usize::from(width).max(1);
+    let first_capacity = columns.saturating_sub(2).max(1);
+    let mut lines = Vec::new();
 
-    let mut line_start = 0usize;
-    // Only one chunk can carry the cursor (mirrors `input_metrics`); once
-    // rendered, later chunks on the same logical line stay plain.
-    let mut found = false;
-    while line_start <= input.len() {
-        let rel_end = input[line_start..]
-            .find('\n')
-            .unwrap_or(input.len() - line_start);
-        let line = &input[line_start..line_start + rel_end];
-        let cursor_in_line = cursor.saturating_sub(line_start);
-        let cursor_here = cursor_in_line <= line.len();
-
-        if line.is_empty() {
-            // Single row: prefix, plus the cursor space when it's on this
-            // (empty) line.
-            let mut spans = vec![prefix_span()];
-            if cursor_here {
-                spans.push(Span::styled(" ", cursor_style));
-            }
-            lines.push(Line::from(spans));
-        } else {
-            let mut offset = 0usize;
-            let mut cap = first_cap;
-            let mut first_row = true;
-            while offset < line.len() {
-                let (chunk, _) = split_at_display_width(&line[offset..], cap);
-                if chunk.is_empty() {
-                    break;
-                }
-                let chunk_end = offset + chunk.len();
-                // The cursor belongs to this chunk when it sits strictly
-                // inside it (and not in an earlier chunk), or exactly at its
-                // end when that end is the end of the logical line (a
-                // mid-line boundary belongs to the next chunk, whose row
-                // starts there).
-                let cursor_in_chunk = cursor_here
-                    && !found
-                    && cursor_in_line >= offset
-                    && (cursor_in_line < chunk_end || chunk_end == line.len());
-
-                let mut spans: Vec<Span<'_>> = Vec::new();
-                if first_row {
-                    spans.push(prefix_span());
-                }
-                if cursor_in_chunk {
-                    found = true;
-                    spans.push(Span::raw(&line[offset..cursor_in_line]));
-                    if cursor_in_line < chunk_end {
-                        let ch = line[cursor_in_line..].chars().next().unwrap_or(' ');
-                        spans.push(Span::styled(ch.to_string(), cursor_style));
-                        let after_start = cursor_in_line + ch.len_utf8();
-                        if after_start < chunk_end {
-                            spans.push(Span::raw(&line[after_start..chunk_end]));
-                        }
-                    } else {
-                        // Cursor at end of the logical line — trailing space.
-                        // The hardware cursor sits on this cell. If the last
-                        // character was wide (CJK, 2 terminal columns), also
-                        // restyle the cell to its right with a visually-blank
-                        // style: that cell carried the wide char's right half,
-                        // and without a change there the buffer diff would
-                        // skip it, leaving a ghost half-character on the
-                        // terminal after the char is deleted. (A wide char is
-                        // itself rewritten over both columns; only the narrow
-                        // trailing space needs this.)
-                        spans.push(Span::styled(" ", cursor_style));
-                        let prev_w = line[..cursor_in_line]
-                            .chars()
-                            .next_back()
-                            .map(|c| {
-                                let mut b = [0u8; 4];
-                                UnicodeWidthStr::width(c.encode_utf8(&mut b))
-                            })
-                            .unwrap_or(1);
-                        if prev_w >= 2 {
-                            spans.push(Span::styled(
-                                " ",
-                                Style::default().fg(theme::TEXT_SECONDARY),
-                            ));
-                        }
-                    }
-                } else {
-                    spans.push(Span::raw(chunk));
-                }
-                lines.push(Line::from(spans));
-
-                offset = chunk_end;
-                cap = w;
-                first_row = false;
-            }
+    // Preserve empty logical lines, including a final newline. Each split
+    // consumes at least one character whenever the remainder is nonempty.
+    for logical_line in input.split('\n') {
+        let (first, mut remaining) = split_at_display_width(logical_line, first_capacity);
+        lines.push(Line::from(vec![prefix_span(), Span::raw(first)]));
+        while !remaining.is_empty() {
+            let (chunk, rest) = split_at_display_width(remaining, columns);
+            lines.push(Line::from(chunk));
+            remaining = rest;
         }
-
-        if line_start + rel_end >= input.len() {
-            break;
-        }
-        line_start += rel_end + 1;
     }
-
     lines
 }
 
@@ -1706,10 +1602,8 @@ fn input_metrics(input: &str, cursor: usize, width: u16) -> InputMetrics {
                     break;
                 }
                 let chunk_end = offset + chunk.len();
-                // Same rule as build_input_lines: the cursor belongs to this
-                // chunk when strictly inside it (and not in an earlier
-                // chunk), or at its end when that end is the end of the
-                // logical line.
+                // A wrap boundary belongs to the next row unless it also
+                // ends the logical line.
                 if cursor_here
                     && !found
                     && cursor_in_line >= offset
@@ -2012,7 +1906,6 @@ mod tests {
     #[test]
     fn test_build_input_lines_matches_metrics() {
         // Rendering must produce exactly as many rows as input_metrics counts.
-        let style = Style::default();
         let cases = [
             ("", 0usize, 80u16),
             ("hello", 5, 80),
@@ -2026,7 +1919,7 @@ mod tests {
         ];
         for (text, cursor, width) in cases {
             let m = input_metrics(text, cursor, width);
-            let lines = build_input_lines(text, cursor, style, width);
+            let lines = build_input_lines(text, width);
             assert_eq!(lines.len(), m.rows, "rows mismatch for {text:?}");
             // Every row fits the width (prefix row: 2 + text ≤ width).
             for (i, line) in lines.iter().enumerate() {
@@ -2043,50 +1936,15 @@ mod tests {
         }
     }
 
+    /// A wide glyph that cannot fit at the right edge moves intact to the
+    /// continuation row. The next logical line gets its own prompt.
     #[test]
-    fn test_build_input_lines_highlights_cursor() {
-        let style = Style::default().bg(ratatui::style::Color::Red);
-        let lines = build_input_lines("hello", 2, style, 80);
-        assert_eq!(lines.len(), 1);
-        let spans = &lines[0].spans;
-        // ["> " prefix, "he", highlighted "l", "lo"]
-        assert_eq!(spans.len(), 4);
-        assert_eq!(spans[2].style.bg, Some(ratatui::style::Color::Red));
-        assert_eq!(spans[2].content.as_ref(), "l");
-    }
-
-    #[test]
-    fn test_build_input_lines_wrapped_cursor_row() {
-        let style = Style::default();
-        // Cursor at the end of a wrapped line: trailing-space cursor on row 1.
-        let lines = build_input_lines("0123456789abc", 13, style, 10);
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].spans[1].content.as_ref(), "01234567");
-        assert_eq!(lines[1].spans[0].content.as_ref(), "89abc");
-        // Row 1 ends with the cursor space.
-        assert_eq!(lines[1].spans.last().unwrap().content.as_ref(), " ");
-    }
-
-    #[test]
-    fn test_build_input_lines_cursor_in_non_terminal_wrapped_chunk() {
-        // Regression: a cursor in an early chunk must NOT bleed into later
-        // chunks of the same wrapped line (missing lower-bound check caused
-        // `line[offset..cursor]` slice panics and phantom cursor highlights).
-        let style = Style::default().bg(ratatui::style::Color::Red);
-        // width=10 → first_cap=8, w=10. 16 chars → two chunks:
-        // "01234567" + "89abcdef". Cursor at byte 3 belongs to chunk 1 only.
-        let lines = build_input_lines("0123456789abcdef", 3, style, 10);
-        assert_eq!(lines.len(), 2);
-        // Row 0: prefix, "012", highlighted "3", "4567".
-        assert_eq!(lines[0].spans.len(), 4, "first chunk should have cursor");
-        assert_eq!(lines[0].spans[2].content.as_ref(), "3");
-        assert_eq!(lines[0].spans[2].style.bg, Some(ratatui::style::Color::Red));
-        // Row 1 must be entirely plain — no cursor highlight.
-        let second_has_cursor = lines[1]
-            .spans
-            .iter()
-            .any(|s| s.style.bg == Some(ratatui::style::Color::Red));
-        assert!(!second_has_cursor, "second chunk should not have cursor");
+    fn mixed_input_wraps_without_extra_cursor_cells() {
+        let rows = build_input_lines("a中b文c\n", 7);
+        let text: Vec<_> = rows.iter().map(ToString::to_string).collect();
+        assert_eq!(text, ["> a中b", "文c", "> "]);
+        let cursor = input_metrics("a中b文c\n", "a中b".len(), 7);
+        assert_eq!((cursor.cursor_row, cursor.cursor_col), (1, 0));
     }
 
     #[test]
@@ -2101,118 +1959,6 @@ mod tests {
         // Cursor after "你" (2 display cols): 2 prefix + 2 = 4.
         let m = input_metrics("你好", "你".len(), 80);
         assert_eq!(m.cursor_col, 2 + 2);
-    }
-
-    #[test]
-    fn test_build_input_lines_cjk_delete_scenario() {
-        // Post-Delete state: was "你好世界" (12 bytes), Delete at byte 3
-        // removed "好", leaving "你世界" (9 bytes) with the cursor still at
-        // byte 3 — now on "世". The cursor highlight must land on "世".
-        let style = Style::default().bg(ratatui::style::Color::Red);
-        let lines = build_input_lines("你世界", 3, style, 80);
-        assert_eq!(lines.len(), 1);
-        let spans = &lines[0].spans;
-        // prefix, "你", highlighted "世", "界"
-        assert_eq!(spans.len(), 4);
-        assert_eq!(spans[2].content.as_ref(), "世");
-        assert_eq!(spans[2].style.bg, Some(ratatui::style::Color::Red));
-        assert_eq!(spans[3].content.as_ref(), "界");
-    }
-
-    #[test]
-    fn test_build_input_lines_wide_char_trailing_ghost_guard() {
-        // Regression: deleting the last CJK char leaves the wide char's
-        // right-half cell unchanged in the buffer, so ratatui's diff skips
-        // it and the terminal shows a ghost half-character under the cursor
-        // block. The trailing-space cursor must restyle that cell (visually
-        // blank) to force a redraw. ASCII (1-col) trailing cursors stay one
-        // cell — no guard needed.
-        let style = Style::default().bg(ratatui::style::Color::Red);
-
-        // CJK end-of-line: cursor space + ghost-guard cell.
-        let lines = build_input_lines("你好世", 9, style, 80);
-        let spans = &lines[0].spans;
-        assert_eq!(spans.len(), 4); // prefix, 你好世, cursor " ", guard " "
-        assert_eq!(spans[2].content.as_ref(), " ");
-        assert_eq!(spans[2].style.bg, Some(ratatui::style::Color::Red));
-        assert_eq!(spans[3].content.as_ref(), " ");
-        // The guard is visually blank (no bg) but carries a fg so the
-        // buffer cell differs from the plain " " it replaces.
-        assert_eq!(spans[3].style.bg, None);
-        assert_ne!(spans[3].style.fg, None);
-
-        // ASCII end-of-line: cursor space only, no guard.
-        let lines = build_input_lines("hell", 4, style, 80);
-        let spans = &lines[0].spans;
-        assert_eq!(spans.len(), 3); // prefix, hell, cursor " "
-        assert_eq!(spans[2].content.as_ref(), " ");
-
-        // Cursor mid-string (on a CJK char): no trailing space at all.
-        let lines = build_input_lines("你好世界", 3, style, 80);
-        let spans = &lines[0].spans;
-        assert_eq!(spans.len(), 4); // prefix, 你, cursor 好, 世界
-    }
-
-    #[test]
-    fn test_cjk_delete_clears_wide_char_trailing_cell() {
-        use loomis_core::Runtime;
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-
-        fn make_app() -> App {
-            let dir = tempfile::tempdir().expect("test tempdir");
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(Runtime::build(loomis_core::CoreConfig::new(
-                    "test-key",
-                    dir.path(),
-                )))
-                .expect("runtime builds in tests");
-            let ui = runtime.ui();
-            let app = App::new("test-model", dir.path().to_path_buf(), ui, runtime);
-            // `dir` lives until the end of the test — the App only renders
-            // (no filesystem access after construction).
-            app
-        }
-
-        // Full-frame check: rendering "你好世界" with the cursor before the
-        // last char, then deleting it, must leave the cell to the right of
-        // the trailing cursor space changed — ratatui's diff redraws it and
-        // the terminal clears the wide char's ghost right half.
-        let mut app = make_app();
-        app.input = "你好世界".into();
-        app.input_cursor = 9; // cursor before "界"
-        let backend = TestBackend::new(80, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
-        let before = terminal.backend().buffer().cell((9, 19)).unwrap().clone();
-
-        // Simulate Delete at cursor 9 (drain bytes 9..12 = "界").
-        // cursor stays 9 = end of "你好世".
-        app.input.drain(9..12);
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
-        let buf = terminal.backend().buffer();
-        let after_cursor = buf.cell((9, 19)).unwrap().clone();
-        let after_right = buf.cell((10, 19)).unwrap().clone();
-
-        // Cursor cell: was the wide char, now the trailing space.
-        assert_eq!(after_cursor.symbol(), " ");
-        assert!(after_cursor.style().bg.is_some());
-        // Right-half cell must differ from the pre-delete frame so the
-        // diff redraws it (previously identical → ghost left behind).
-        assert_ne!(
-            after_right.style().fg,
-            before.style().fg,
-            "wide char's right-half cell must change to force a redraw"
-        );
-        assert_eq!(after_right.symbol(), " ");
-        assert_ne!(
-            after_right.style().bg,
-            Some(ratatui::style::Color::Red),
-            "guard cell stays visually blank (no cursor background)"
-        );
     }
 
     #[test]
