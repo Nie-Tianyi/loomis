@@ -36,10 +36,13 @@ Use read-only snapshots and `AgentHook::before_llm_call` for dynamic prompts.
 Rebuild skill, todo and plan state from the selected context. Queue local
 shell commands until the active run finishes, and drain approvals, tool work
 and terminal commits before a switch. Never write legacy snapshot files.
-This checkout requires the sibling ToolContext API (agent_oxide 13976fb).
+This checkout requires the sibling ToolContext and HookContext APIs.
 The runtime passes its reply router to EngineContext. Approval hooks and tool
 methods receive the same per-call ToolContext. Use ctx.request_intervention
 so cancellation releases the waiter and replay retains the decision.
+Each async hook takes a final &mut HookContext<'_>. Use ctx.generate(request).await
+for automatic usage tracking. Compaction and profile synthesis reuse the main
+client with the Flash model. Use hook_with_client to override one provider.
 Check the sibling Cargo patch with `cargo tree -i agent_oxide` before testing.
 
 ## Build & Test

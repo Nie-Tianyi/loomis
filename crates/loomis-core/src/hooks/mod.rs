@@ -21,7 +21,11 @@ pub use todo_hook::TodoListHook;
 #[cfg(test)]
 async fn edit(hook: &impl agent_oxide::AgentHook, memory: &mut agent_oxide::Memory) {
     if let Some(patch) = hook
-        .before_llm_call(memory.context_id().as_str(), memory)
+        .before_llm_call(
+            memory.context_id().as_str(),
+            memory,
+            &mut agent_oxide::HookContext::default(),
+        )
         .await
         .unwrap()
     {

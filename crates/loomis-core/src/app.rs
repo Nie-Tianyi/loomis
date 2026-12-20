@@ -320,8 +320,6 @@ pub(crate) async fn assemble(
         None => client,
     };
     let subagent_client = client.clone(); // clone before client is moved into EngineContext
-    let profile_client = client.clone(); // clone for ProfileHook synthesis
-    let compact_client = client.clone();
 
     // ── Subagent tools are registered below, after the parent tool set is
     // complete — the parent registry handed to SubagentTool::new must not
@@ -454,22 +452,17 @@ pub(crate) async fn assemble(
     );
 
     // MacroCompactHook — LLM summarisation when over budget.
-    // Blocks the agent task via agent_oxide::engine::block_on (separate thread from the frontend).
+    // Both hooks use the main provider with the configured Flash model.
     let macro_compact = agent_oxide::compact::MacroCompactHook::new(
-        flash_model.to_string(),
+        flash_model,
         agent_oxide::compact::DEFAULT_COMPACT_TOKEN_LIMIT,
         agent_oxide::compact::DEFAULT_KEEP_LAST_N,
-        compact_client,
     );
 
     // ProfileHook — collects user behaviour signals across sessions,
     // periodically synthesises them via flash-model LLM, and injects
     // a [PROFILE] System message so the agent personalises responses.
-    let profile_hook = ProfileHook::new(
-        workspace_root.to_path_buf(),
-        flash_model.to_string(),
-        profile_client,
-    );
+    let profile_hook = ProfileHook::new(workspace_root.to_path_buf(), flash_model.to_string());
 
     let todo_list_hook = TodoListHook::new(todo_state.clone());
     // Changes are confirmed in registration order. Clear eligible outputs

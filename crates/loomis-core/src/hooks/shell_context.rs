@@ -59,7 +59,13 @@ impl ShellContextHook {
 #[agent_oxide::async_trait]
 impl AgentHook for ShellContextHook {
     /// Capture the insertion point without copying history or holding a lock across await.
-    async fn on_run_start(&self, _: &str, _: &str, memory: &SharedMemory) {
+    async fn on_run_start(
+        &self,
+        _: &str,
+        _: &str,
+        memory: &SharedMemory,
+        _ctx: &mut agent_oxide::HookContext<'_>,
+    ) {
         if let Ok(mut pending) = self.pending()
             && !pending.messages.is_empty()
         {
@@ -72,6 +78,7 @@ impl AgentHook for ShellContextHook {
         &self,
         _: &str,
         memory: &Memory,
+        _ctx: &mut agent_oxide::HookContext<'_>,
     ) -> Result<Option<ContextPatch>, AgentError> {
         let mut pending = self.pending()?;
         if pending.messages.is_empty() {

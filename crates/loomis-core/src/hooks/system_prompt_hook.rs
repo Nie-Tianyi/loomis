@@ -108,6 +108,7 @@ impl AgentHook for SystemPromptHook {
         &self,
         _session_id: &str,
         mem: &agent_oxide::Memory,
+        _ctx: &mut agent_oxide::HookContext<'_>,
     ) -> Result<Option<agent_oxide::memory::ContextPatch>, agent_oxide::AgentError> {
         if mem
             .messages()

@@ -141,6 +141,7 @@ async fn turn(root: &Path, existing: Option<String>) -> Result<String, Box<dyn s
                 );
                 let request = exchange(&listener, "200 OK", summary).await?;
                 assert_eq!(request["stream"], false);
+                assert_eq!(request["model"], crate::config::DEFAULT_FLASH_MODEL);
                 if round == 1 {
                     requests.push(
                         exchange(
@@ -170,6 +171,11 @@ async fn turn(root: &Path, existing: Option<String>) -> Result<String, Box<dyn s
     .await?;
     completed?;
     let requests = requests?;
+    assert!(
+        requests
+            .iter()
+            .all(|request| request["model"] == crate::config::DEFAULT_MODEL)
+    );
     let live = ui.run_metrics.snapshot();
     let run = live.run_id.ok_or("missing run ID")?;
     runtime.shutdown_and_wait().await?;

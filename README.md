@@ -54,7 +54,7 @@ Loomis 有工具，它不只是聊天——它真的能干活。
 - [Rust](https://www.rust-lang.org/tools/install) 工具链
 - [DeepSeek API](https://platform.deepseek.com/) 密钥
 
-当前开发版使用了 `agent_oxide` 的 `ToolContext` 接口。请把包含提交 `13976fb` 的框架源码放在 Loomis 的同级目录 `../agent_oxide`。在 Loomis 的 `.cargo/config.toml` 中加入以下配置，已有同名配置时直接复用。
+当前开发版使用了 `agent_oxide` 的 `ToolContext` 和 `HookContext::generate` 接口。请把包含这两个接口的框架源码放在 Loomis 的同级目录 `../agent_oxide`。在 Loomis 的 `.cargo/config.toml` 中加入以下配置，已有同名配置时直接复用。
 
 ```toml
 [patch.crates-io]

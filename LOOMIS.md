@@ -19,10 +19,13 @@ Use read-only snapshots and `AgentHook::before_llm_call` for dynamic prompts.
 Rebuild skill, todo and plan state from the selected context. Queue local
 shell commands until the active run finishes, and drain approvals, tool work
 and terminal commits before a switch. Never write legacy snapshot files.
-This checkout requires the sibling ToolContext API (agent_oxide 13976fb).
+This checkout requires the sibling ToolContext and HookContext APIs.
 The runtime passes its reply router to EngineContext. Approval hooks and tool
 methods receive the same per-call ToolContext. Use ctx.request_intervention
 so cancellation releases the waiter and replay retains the decision.
+Each async hook takes a final &mut HookContext<'_>. Use ctx.generate(request).await
+for automatic usage tracking. Compaction and profile synthesis reuse the main
+client with the Flash model. Use hook_with_client to override one provider.
 Check the sibling Cargo patch with `cargo tree -i agent_oxide` before testing.
 
 ## Build & Test
@@ -149,15 +152,15 @@ All have default no-ops. Naming convention:
 | `after_<action>` | Observe results or edit history after a model reply |
 
 Callbacks (all receive `session_id: &str`):
-- `on_run_start(&str, user_input: &str, memory: &SharedMemory)`
-- `on_run_finish(&str, outcome: &RunOutcome, memory: &SharedMemory)`
+- `on_run_start(&str, user_input: &str, memory: &SharedMemory, ctx: &mut HookContext<'_>)`
+- `on_run_finish(&str, outcome: &RunOutcome, memory: &SharedMemory, ctx: &mut HookContext<'_>)`
 - `on_step_start(&str, step: usize, max_steps: usize)`
-- `before_llm_call(&str, memory: &Memory)`
-- `after_llm_call(&str, response: &Message, memory: &Memory)`
+- `before_llm_call(&str, memory: &Memory, ctx: &mut HookContext<'_>)`
+- `after_llm_call(&str, response: &Message, memory: &Memory, ctx: &mut HookContext<'_>)`
 - `on_llm_retry(&str, attempt: usize)`
 - `on_llm_end(&str, response: &Message)`
 - `on_llm_error(&str, error: &ProviderError, attempt: usize, will_retry: bool)`
-- `before_tool_call(&str, tool_call: &ToolCall) -> Result<(), AgentError>`
+- `before_tool_call(&str, tool_call: &ToolCall, ctx: &ToolContext) -> Result<(), AgentError>`
 - `after_tool_call(&str, tool_call: &ToolCall, observation: &str)`
 - `on_tool_failed(&str, tool_call: &ToolCall, error: &str)`
 - `on_tool_rejected(&str, tool_call: &ToolCall, error: &str)`
@@ -301,7 +304,7 @@ conservative — only non-empty synthesis fields overwrite existing values.
 `ProfileHook` (build + inject `[PROFILE]` System message),
 `SandboxHook` (security) +
 framework hooks: `SkillHook` (skills, syncs active skills to `[SKILL]`
-System messages), `MicroCompactHook` + `MacroCompactHook<C>` (compact
+System messages), `MicroCompactHook` + `MacroCompactHook` (compact
 module).
 Registration order in loomis-core's assembly: shell_context → system_prompt →
 skill → plan_mode → profile → micro_compact → macro_compact →

@@ -191,7 +191,11 @@ async fn load_skill(
     let hook = agent_oxide::skills::SkillHook::new(Arc::new(RwLock::new(proposed.clone())));
     let snapshot = agent.memory().read().map_err(|e| e.to_string())?;
     if let Some(edit) = hook
-        .before_llm_call(agent.session_id().as_str(), &snapshot)
+        .before_llm_call(
+            agent.session_id().as_str(),
+            &snapshot,
+            &mut agent_oxide::HookContext::default(),
+        )
         .await
         .map_err(|e| e.to_string())?
     {

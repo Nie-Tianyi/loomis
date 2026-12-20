@@ -267,6 +267,7 @@ impl AgentHook for PlanModeHook {
         &self,
         _session_id: &str,
         mem: &agent_oxide::Memory,
+        _ctx: &mut agent_oxide::HookContext<'_>,
     ) -> Result<Option<agent_oxide::memory::ContextPatch>, agent_oxide::AgentError> {
         let mut contents = Vec::new();
         if self.plan_mode.active.load(Ordering::SeqCst) {
