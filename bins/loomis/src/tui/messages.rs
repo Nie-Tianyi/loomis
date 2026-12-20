@@ -58,11 +58,11 @@ pub enum ChatMessage {
         request_id: String,
         title: String,
         description: String,
-        options: Vec<String>,
+        options: Vec<loomis_core::InterventionOption>,
         responded: bool,
         /// Index of the chosen option after the user responds.
         chosen: Option<usize>,
-        /// Custom text if the user picked the "…"-suffixed option.
+        /// Custom text if the user picked a text-input option.
         custom_text: Option<String>,
         timestamp: String,
     },

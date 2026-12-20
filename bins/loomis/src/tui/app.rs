@@ -115,8 +115,7 @@ pub struct App {
     /// Index of the currently highlighted option while an intervention
     /// prompt is pending. `None` when no intervention is active.
     pub intervene_selection: Option<usize>,
-    /// `true` when the user is typing custom text for a
-    /// "Deny with reason…" option.
+    /// True while editing a response to a text-input option.
     pub intervene_text_mode: bool,
     /// Saved input buffer before entering custom-text mode, restored on
     /// submit or cancel.
@@ -845,6 +844,30 @@ mod tests {
             .expect("runtime builds in tests");
         let ui = runtime.ui();
         App::new("test-model", test_workspace().clone(), ui, runtime)
+    }
+
+    /// Enter follows the option type even when the labels suggest the opposite.
+    #[test]
+    fn intervention_input_depends_on_type_not_punctuation() {
+        use loomis_core::InterventionOption::{Choice, TextInput};
+        let mut app = make_app();
+        app.messages.push(ChatMessage::Intervene {
+            request_id: "test".into(),
+            title: "Question".into(),
+            description: String::new(),
+            options: vec![TextInput("Explain".into()), Choice("Wait…".into())],
+            responded: false,
+            chosen: None,
+            custom_text: None,
+            timestamp: String::new(),
+        });
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.handle_key(enter).is_none());
+        assert!(app.intervene_text_mode);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(app.handle_key(enter).is_some());
+        assert!(!app.intervene_text_mode);
     }
 
     // ── apply_event ─────────────────────────────────────────────

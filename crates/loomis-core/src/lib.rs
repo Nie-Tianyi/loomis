@@ -23,7 +23,9 @@ mod user_shell;
 // Frontends consume these through loomis-core so they never depend on the
 // framework crate directly. All are UI-agnostic framework types.
 
-pub use agent_oxide::engine::{AgentEvent, CallOrigin, InterventionResponse, panic_message};
+pub use agent_oxide::engine::{
+    AgentEvent, CallOrigin, InterventionOption, InterventionResponse, panic_message,
+};
 pub use agent_oxide::events::RunId;
 pub use agent_oxide::memory::{Memory, PendingHints, SharedMemory};
 pub use agent_oxide::observability::{RunMetrics, RunSnapshot, RunState};

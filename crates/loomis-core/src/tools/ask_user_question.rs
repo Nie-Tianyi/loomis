@@ -19,6 +19,7 @@
 
 use std::time::Duration;
 
+use agent_oxide::InterventionOption;
 use agent_oxide::tools::{ProgressStream, ToolError, tool};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -44,13 +45,28 @@ pub(crate) struct AskUserQuestionArgs {
     )]
     pub description: Option<String>,
 
-    /// Predefined choices for the user. If omitted or empty, the user
-    /// types a free-form text response. An option whose label ends with
-    /// "…" (like "Other…") lets the user type custom text.
-    #[schemars(
-        description = "Predefined choices for the user to pick from. If omitted, the user types a free-form response. End an option with \"…\" to allow custom text input."
-    )]
+    /// Fixed choices. Omit them for a free-form question.
     pub options: Option<Vec<String>>,
+    /// Optional label for an additional free-form response alongside fixed choices.
+    pub text_input_label: Option<String>,
+}
+
+/// Build fixed choices and an optional text field without interpreting labels.
+fn question_options(
+    choices: Option<Vec<String>>,
+    text_label: Option<String>,
+) -> Vec<InterventionOption> {
+    let mut options: Vec<_> = choices
+        .unwrap_or_default()
+        .into_iter()
+        .map(InterventionOption::Choice)
+        .collect();
+    if let Some(label) = text_label {
+        options.push(InterventionOption::TextInput(label));
+    } else if options.is_empty() {
+        options.push(InterventionOption::TextInput("Answer…".into()));
+    }
+    options
 }
 
 // ── Tool ────────────────────────────────────────────────────────────────────
@@ -68,14 +84,15 @@ pub(crate) struct AskUserQuestionArgs {
 /// {
 ///   "question": "Which approach should I use?",
 ///   "description": "Option A is faster, Option B is more maintainable.",
-///   "options": ["Option A", "Option B", "Other…"]
+///   "options": ["Option A", "Option B"],
+///   "text_input_label": "Other…"
 /// }
 /// ```
 ///
 /// # Response
 ///
 /// - Predefined option selected → the label text (e.g. `"Option A"`)
-/// - "…" option with custom text → the custom text only
+/// - Free-form option → the custom text only
 /// - User cancelled (Esc) → error
 /// - Timeout after 5 minutes → error
 #[tool(
@@ -105,12 +122,7 @@ impl AskUserQuestionTool {
         args: AskUserQuestionArgs,
         ctx: &agent_oxide::ToolContext,
     ) -> Result<ProgressStream, ToolError> {
-        // Default to a single free-text option if none provided.
-        let options: Vec<String> = args
-            .options
-            .filter(|opts| !opts.is_empty())
-            .unwrap_or_else(|| vec!["Answer…".into()]);
-
+        let options = question_options(args.options, args.text_input_label);
         let response = ctx.request_intervention(
             args.question,
             args.description.unwrap_or_default(),
@@ -138,14 +150,14 @@ impl AskUserQuestionTool {
         match (response.chosen, response.custom_text) {
             (None, _) => Err(ToolError::Execution("User cancelled the question".into())),
             (Some(_), Some(custom)) => {
-                // User selected "…" option and typed custom text.
+                // User selected a text-input option and typed custom text.
                 Ok(ProgressStream::done(custom))
             }
             (Some(idx), None) => {
                 // User selected a specific option.
                 let label = options
                     .get(idx)
-                    .cloned()
+                    .map(|option| option.label().to_owned())
                     .unwrap_or_else(|| format!("Option {idx}"));
                 Ok(ProgressStream::done(label))
             }
@@ -159,6 +171,22 @@ impl AskUserQuestionTool {
 mod tests {
     use super::*;
     use agent_oxide::tools::Tool;
+
+    /// Punctuation cannot turn a choice into a prompt or suppress a text field.
+    #[test]
+    fn question_types_are_independent_of_labels() {
+        assert_eq!(
+            question_options(Some(vec!["Wait…".into()]), Some("Explain".into())),
+            [
+                InterventionOption::Choice("Wait…".into()),
+                InterventionOption::TextInput("Explain".into())
+            ]
+        );
+        assert!(matches!(
+            question_options(None, None).as_slice(),
+            [InterventionOption::TextInput(_)]
+        ));
+    }
 
     #[test]
     fn test_name() {

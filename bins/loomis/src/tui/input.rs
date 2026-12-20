@@ -1235,7 +1235,7 @@ impl App {
     /// - **Navigation** (`intervene_text_mode == false`): ↑↓ to move
     ///   highlight, Enter to select, Esc to cancel, first-char to jump.
     /// - **Text input** (`intervene_text_mode == true`): typing custom
-    ///   text for the "…"-suffixed option. Enter submits, Esc goes back.
+    ///   text for a text-input option. Enter submits, Esc goes back.
     fn handle_intervene_key(&mut self, key: KeyEvent) -> Option<RuntimeCommand> {
         // ── Text-input sub-mode ──────────────────────────────────
         if self.intervene_text_mode {
@@ -1244,7 +1244,7 @@ impl App {
 
         // ── Navigation sub-mode ──────────────────────────────────
         // Lazy-init the selection to the first option.
-        let (options_len, _responded) = self.intervene_state();
+        let options_len = self.intervene_options().len();
         if self.intervene_selection.is_none() || self.intervene_selection.unwrap() >= options_len {
             self.intervene_selection = Some(0);
         }
@@ -1264,24 +1264,10 @@ impl App {
             }
             KeyCode::Enter => {
                 let sel = self.intervene_selection.unwrap_or(0);
-                let options: Vec<String> = self
-                    .messages
-                    .iter()
-                    .rev()
-                    .find_map(|msg| match msg {
-                        ChatMessage::Intervene {
-                            responded: false,
-                            options,
-                            ..
-                        } => Some(options.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-
-                let chosen_label = options.get(sel).cloned().unwrap_or_default();
-
-                if chosen_label.ends_with('…') {
-                    // Enter text-input sub-mode instead of submitting.
+                if matches!(
+                    self.intervene_options().get(sel),
+                    Some(loomis_core::InterventionOption::TextInput(_))
+                ) {
                     self.enter_intervene_text_mode();
                     None
                 } else {
@@ -1297,24 +1283,12 @@ impl App {
                 // Navigate to the first option whose label starts with
                 // this character (case-insensitive). Does NOT auto-confirm.
                 let c_lower = c.to_ascii_lowercase();
-                let options: Vec<String> = self
-                    .messages
+                if let Some(index) = self
+                    .intervene_options()
                     .iter()
-                    .rev()
-                    .find_map(|msg| match msg {
-                        ChatMessage::Intervene {
-                            responded: false,
-                            options,
-                            ..
-                        } => Some(options.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                for (i, opt) in options.iter().enumerate() {
-                    if opt.to_ascii_lowercase().starts_with(c_lower) {
-                        self.intervene_selection = Some(i);
-                        break;
-                    }
+                    .position(|opt| opt.label().to_ascii_lowercase().starts_with(c_lower))
+                {
+                    self.intervene_selection = Some(index);
                 }
                 None
             }
@@ -1322,8 +1296,7 @@ impl App {
         }
     }
 
-    /// Handles keys while the user is typing custom text for a
-    /// "Deny with reason…" option.
+    /// Handle editing and submission of a free-form response.
     fn handle_intervene_text_key(&mut self, key: KeyEvent) -> Option<RuntimeCommand> {
         match key.code {
             KeyCode::Enter => {
@@ -1382,8 +1355,7 @@ impl App {
         }
     }
 
-    /// Saves the current input buffer and enters custom-text mode for
-    /// the "Deny with reason…" option.
+    /// Save the current input buffer before editing a free-form response.
     fn enter_intervene_text_mode(&mut self) {
         self.intervene_saved_input = self.input.clone();
         self.intervene_saved_cursor = self.input_cursor;
@@ -1402,18 +1374,20 @@ impl App {
         self.intervene_text_mode = false;
     }
 
-    /// Returns `(options_len, has_been_responded)` for the pending intervention.
-    fn intervene_state(&self) -> (usize, bool) {
+    /// Borrow the latest unanswered prompt for navigation and submission.
+    fn intervene_options(&self) -> &[loomis_core::InterventionOption] {
         self.messages
             .iter()
             .rev()
             .find_map(|msg| match msg {
                 ChatMessage::Intervene {
-                    options, responded, ..
-                } => Some((options.len(), *responded)),
+                    options,
+                    responded: false,
+                    ..
+                } => Some(options.as_slice()),
                 _ => None,
             })
-            .unwrap_or((0, true))
+            .unwrap_or_default()
     }
 
     /// Marks the last unresponded intervention as completed and returns

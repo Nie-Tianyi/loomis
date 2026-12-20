@@ -210,7 +210,11 @@ impl ExitPlanModeTool {
         let response = ctx.request_intervention(
             "Approve Plan?".into(),
             description,
-            vec!["Approve".into(), "Suggest changes…".into(), "Cancel".into()],
+            vec![
+                "Approve".into(),
+                agent_oxide::InterventionOption::TextInput("Suggest changes…".into()),
+                "Cancel".into(),
+            ],
             Duration::from_secs(300),
         );
 

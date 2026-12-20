@@ -617,7 +617,10 @@ fn message_to_lines<'a>(
             let mut lines = Vec::new();
             if *responded {
                 let summary = if let Some(idx) = chosen {
-                    let label = options.get(*idx).map(|s| s.as_str()).unwrap_or("?");
+                    let label = options
+                        .get(*idx)
+                        .map(|option| option.label())
+                        .unwrap_or("?");
                     if let Some(text) = custom_text {
                         format!("{label}: {text}")
                     } else {
@@ -689,7 +692,7 @@ fn message_to_lines<'a>(
                         };
                         lines.push(Line::from(vec![
                             Span::raw("       "),
-                            Span::styled(format!("{prefix}{opt}"), style),
+                            Span::styled(format!("{prefix}{}", opt.label()), style),
                         ]));
                     }
                 }
@@ -1697,7 +1700,10 @@ fn estimate_lines(msg: &ChatMessage, width: u16) -> usize {
         } => {
             if *responded {
                 if let Some(idx) = chosen {
-                    let label = options.get(*idx).map(|s| s.as_str()).unwrap_or("?");
+                    let label = options
+                        .get(*idx)
+                        .map(|option| option.label())
+                        .unwrap_or("?");
                     if let Some(text) = custom_text {
                         format!("  ✓ {title} → {label}: {text}")
                     } else {
@@ -1707,7 +1713,11 @@ fn estimate_lines(msg: &ChatMessage, width: u16) -> usize {
                     format!("  ✓ {title} → Cancelled")
                 }
             } else {
-                let opts = options.join(" / ");
+                let opts = options
+                    .iter()
+                    .map(|option| option.label())
+                    .collect::<Vec<_>>()
+                    .join(" / ");
                 format!("  ⚡ {title}\n{description}\n  [{opts}]")
             }
         }
