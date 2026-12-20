@@ -142,6 +142,11 @@ async fn turn(root: &Path, existing: Option<String>) -> Result<String, Box<dyn s
                 let request = exchange(&listener, "200 OK", summary).await?;
                 assert_eq!(request["stream"], false);
                 assert_eq!(request["model"], crate::config::DEFAULT_FLASH_MODEL);
+                assert!(
+                    request["messages"][0]["content"].as_str().is_some_and(
+                        |prompt| prompt.starts_with(crate::hooks::SUMMARY_INSTRUCTIONS)
+                    )
+                );
                 if round == 1 {
                     requests.push(
                         exchange(

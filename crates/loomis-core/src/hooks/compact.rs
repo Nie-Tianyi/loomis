@@ -4,6 +4,12 @@
 use agent_oxide::compact::{DEFAULT_KEEP_RECENT_TOOL_OUTPUTS, MicroCompactHook};
 use serde_json::Value;
 
+/// Preserve the context needed to resume coding work after compaction.
+pub(crate) const SUMMARY_INSTRUCTIONS: &str = "\
+Summarise the conversation in one concise paragraph. Preserve file paths and line ranges, \
+shell commands and their outcomes, unfinished tasks and pending requests, decisions and \
+their rationale, user preferences, constraints and feedback.";
+
 /// Configure the tools whose old results can be fetched again.
 pub(crate) fn micro_compact() -> MicroCompactHook {
     let tools = ["read", "shell", "grep", "glob", "edit", "write", "ls"];

@@ -451,7 +451,8 @@ pub(crate) async fn assemble(
         flash_model,
         agent_oxide::compact::DEFAULT_COMPACT_TOKEN_LIMIT,
         agent_oxide::compact::DEFAULT_KEEP_LAST_N,
-    );
+    )
+    .with_instructions(crate::hooks::SUMMARY_INSTRUCTIONS);
 
     // ProfileHook — collects user behaviour signals across sessions,
     // periodically synthesises them via flash-model LLM, and injects
