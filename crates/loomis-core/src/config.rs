@@ -10,6 +10,27 @@ pub const DEFAULT_MODEL: &str = "deepseek-v4-pro";
 /// Default cheap model (compaction, profile synthesis, subagents).
 pub const DEFAULT_FLASH_MODEL: &str = "deepseek-v4-flash";
 
+/// Seed new workspace configurations with the local Rust dependency cache.
+/// Existing policies, including empty read-only lists, take precedence.
+fn initial_sandbox() -> SandboxConfig {
+    let mut config = SandboxConfig::default();
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| PathBuf::from(home).join(".cargo"))
+        });
+    if let Some(registry) = cargo_home.map(|home| home.join("registry"))
+        && registry.is_absolute()
+        && registry.is_dir()
+        && let Some(path) = registry.to_str()
+    {
+        config.filesystem.read_only_paths.push(path.to_owned());
+    }
+    config
+}
+
 /// Everything [`Runtime::build`](crate::Runtime::build) needs to assemble
 /// the agent. Builder-style: `CoreConfig::new(api_key, workspace_root)
 /// .model(..).flash_model(..)`.
@@ -84,7 +105,7 @@ impl CoreConfig {
             Some(config) => return config.clone(),
             None => {
                 let config_path = self.workspace_root.join(".loomis").join("config.toml");
-                match SandboxConfig::load(&config_path) {
+                match SandboxConfig::load_or_init(&config_path, initial_sandbox) {
                     Ok(cfg) => cfg,
                     Err(e) => {
                         tracing::warn!(
@@ -100,5 +121,31 @@ impl CoreConfig {
             config.audit.log_file = ".loomis/audit.jsonl".into();
         }
         config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// User configuration can opt out of the Cargo registry on every launch.
+    #[test]
+    fn existing_config_keeps_empty_read_only_paths() -> std::io::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let config = CoreConfig::new("test", workspace.path());
+        let dir = workspace.path().join(".loomis");
+        std::fs::create_dir(&dir)?;
+        std::fs::write(
+            dir.join("config.toml"),
+            "[filesystem]\nread_only_paths = []",
+        )?;
+        assert!(
+            config
+                .resolve_sandbox()
+                .filesystem
+                .read_only_paths
+                .is_empty()
+        );
+        Ok(())
     }
 }
