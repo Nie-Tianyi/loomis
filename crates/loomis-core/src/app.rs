@@ -443,13 +443,7 @@ pub(crate) async fn assemble(
     let approval_hook = SandboxHook::new(shell_filter.clone(), resource_tracker, audit_logger);
 
     // MicroCompactHook — clears old tool output content
-    let micro_compact = agent_oxide::compact::MicroCompactHook::new(
-        agent_oxide::compact::DEFAULT_KEEP_RECENT_TOOL_OUTPUTS,
-        agent_oxide::compact::DEFAULT_COMPACT_ELIGIBLE_TOOLS
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-    );
+    let micro_compact = crate::hooks::micro_compact();
 
     // MacroCompactHook — LLM summarisation when over budget.
     // Both hooks use the main provider with the configured Flash model.

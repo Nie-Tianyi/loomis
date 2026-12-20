@@ -200,9 +200,10 @@ user `!command` invocations.
 
 ### Two-tier compaction (compact module)
 
-1. **MicroCompact** — `before_llm_call` replaces old tool outputs from
-   high-volume tools (`read`, `shell`, `grep`, `glob`, `edit`, `write`, `ls`)
-   in-place, keeping the most recent N intact (default 15).
+1. **MicroCompact** — `hooks/compact.rs` selects `read`, `shell`, `grep`,
+   `glob`, `edit`, `write` and `ls` and provides descriptions via `with_formatter`.
+   The hook keeps the most recent 15 eligible outputs across all tools.
+   Older results receive placeholder revisions with a generic fallback.
 2. **MacroCompact** — `before_llm_call` checks `prompt_tokens` from the last
    `Usage` against a token threshold (default 1,000,000 tokens); when over,
    snapshots old non-System messages (keeping last N), calls a compact model

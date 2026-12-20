@@ -1,5 +1,7 @@
 //! Concrete [`AgentHook`](agent_oxide::engine::AgentHook) implementations.
 
+mod compact;
+pub(crate) use compact::micro_compact;
 mod plan_mode_hook;
 mod profile_hook;
 mod shell_context;
