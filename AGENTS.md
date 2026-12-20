@@ -244,12 +244,22 @@ read/ls/glob/grep/calculator), `enter_plan_mode`, `exit_plan_mode`, `write`
 `/approve` exits plan mode and archives the plan to
 `.loomis/plan/<summary>.md`.
 
+### Markdown definition loading
+
+Generate skill and subagent descriptions with `description: >-` followed by
+two-space-indented lines. Ordinary YAML strings remain supported. The
+framework retries an unquoted colon in a plain description in memory and
+warns about possible Rust attributes lost to YAML comments. Other invalid
+definitions are skipped. Forward discovery diagnostics after the initial
+session opens through `SessionNotice::StartupDiagnostic`. Keep these messages
+out of session history and model prompts.
+
 ### Skills
 
 `.md` files (YAML frontmatter + body) discovered at startup from
 `<workspace>/.loomis/skills/` and `~/.loomis/skills/`; a `skill-generator.md`
-is seeded on first run. Format: `---\nname: my-skill\ndescription: one
-line\n---\n\n# Body`. Three framework components: `SkillRegistry` (skills
+is seeded on first run. Format: `---\nname: my-skill\ndescription: >-\n  Trigger
+text\n---\n\n# Body`. Three framework components: `SkillRegistry` (skills
 crate, discovery/parse), `SkillTool` (the LLM-facing `skill(name=...)`
 tool, writes to `ActiveSkills`), `SkillHook` (injects `[SKILL]` System
 messages via remove-then-reinsert). `ActiveSkills`

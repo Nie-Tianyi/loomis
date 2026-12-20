@@ -1,6 +1,9 @@
 ---
 name: skill-generator
-description: Create new skills for Loomis. Use when the user asks to create, author, write, or set up a new skill — or when you need to capture a recurring workflow as a reusable skill.
+description: >-
+  Create new skills for Loomis. Use when the user asks to create, author,
+  write, or set up a new skill — or when you need to capture a recurring
+  workflow as a reusable skill.
 ---
 
 # Skill Generator
@@ -14,7 +17,8 @@ Each skill is a single `.md` file placed in `.loomis/skills/` in the project wor
 ```markdown
 ---
 name: my-skill-name
-description: One-line description of what this skill does and when to trigger it.
+description: >-
+  Describe what the skill does, when to invoke it and any input it needs.
 ---
 
 Markdown body with full skill instructions...
@@ -23,6 +27,9 @@ Markdown body with full skill instructions...
 **Required frontmatter fields:**
 - `name`: kebab-case identifier (e.g., `code-review`, `pdf-extract`). Used as the lookup key in the `skill` tool.
 - `description`: Short description (ideally 10-30 words). This is the primary triggering mechanism — the LLM reads this to decide whether to load the skill. Include when-to-use context, not just what-it-does.
+
+Use `>-` for generated descriptions. Indent each line by two spaces to keep
+literal text such as `diff: checks` and `#[async_trait]`. Put detailed steps in the body.
 
 **Body**: Standard Markdown. Loaded as a System message when the skill is activated. Write clear, imperative instructions.
 

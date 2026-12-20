@@ -1,6 +1,12 @@
 ---
 name: investigator
-description: Delegate a complex task to a sub-agent with read-only workspace tools (read, ls, glob, grep, calculator). The sub-agent works independently — it can investigate, search, and analyze, but cannot write, edit, or execute shell commands. Use this for multi-step tasks requiring multiple tool calls and independent reasoning. Provide a clear description and a detailed prompt with specific instructions about the expected output format.
+description: >-
+  Delegate a complex task to a sub-agent with read-only workspace tools (read,
+  ls, glob, grep, calculator). The sub-agent works independently — it can
+  investigate, search, and analyze, but cannot write, edit, or execute shell
+  commands. Use this for multi-step tasks requiring multiple tool calls and
+  independent reasoning. Provide a clear description and a detailed prompt
+  with specific instructions about the expected output format.
 tools: [read, ls, glob, grep, calculator]
 ---
 

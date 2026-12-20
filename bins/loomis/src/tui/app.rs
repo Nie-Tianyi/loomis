@@ -1093,6 +1093,20 @@ mod tests {
         ));
     }
 
+    /// Replay startup ordering and ensure diagnostics stay out of later sessions.
+    #[test]
+    fn startup_diagnostic_follows_banner_and_is_not_replayed() {
+        use loomis_core::SessionNotice;
+        let mut app = make_app();
+        app.apply_session_notice(SessionNotice::Opened("first".into()));
+        app.apply_session_notice(SessionNotice::StartupDiagnostic("Skill warning".into()));
+        assert!(matches!(app.messages.as_slice(),
+            [ChatMessage::Welcome { .. }, ChatMessage::System { content, .. }] if content == "Skill warning"));
+        app.apply_session_notice(SessionNotice::Opened("second".into()));
+        assert!(matches!(app.messages.as_slice(),
+            [ChatMessage::System { content, .. }] if content.contains("second")));
+    }
+
     #[test]
     fn test_slash_new_returns_clear_command() {
         let mut app = make_app();

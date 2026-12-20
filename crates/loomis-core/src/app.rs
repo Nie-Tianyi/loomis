@@ -274,7 +274,8 @@ pub(crate) async fn assemble(
         workspace_root.join(".loomis").join("skills"),
         dirs_fallback().join(".loomis").join("skills"),
     ];
-    let skill_registry = Arc::new(SkillRegistry::discover(&skill_search_paths));
+    let skills = SkillRegistry::discover_with_diagnostics(&skill_search_paths);
+    let skill_registry = Arc::new(skills.registry);
     let active_skills: agent_oxide::skills::ActiveSkills = Arc::new(RwLock::new(HashMap::new()));
 
     // ── Subagents ─────────────────────────────────────────────
@@ -287,7 +288,20 @@ pub(crate) async fn assemble(
         workspace_root.join(".loomis").join("subagents"),
         dirs_fallback().join(".loomis").join("subagents"),
     ];
-    let subagent_registry = SubagentRegistry::discover(&subagent_search_paths);
+    let subagents = SubagentRegistry::discover_with_diagnostics(&subagent_search_paths);
+    let subagent_registry = subagents.registry;
+    // Keep discovery problems out of prompts and persisted session messages.
+    sessions.startup_diagnostics = skills
+        .diagnostics
+        .into_iter()
+        .map(|issue| format!("Skill {issue}"))
+        .chain(
+            subagents
+                .diagnostics
+                .into_iter()
+                .map(|issue| format!("Subagent {issue}")),
+        )
+        .collect();
 
     // ── Tool registry ────────────────────────────────────────
     let mut registry = ToolRegistry::new();

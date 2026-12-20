@@ -16,6 +16,8 @@ use tokio::{sync::watch, task::JoinHandle};
 pub enum SessionNotice {
     /// An active session is available. Rebuild the display from its memory.
     Opened(String),
+    /// Display a definition warning or failure once after the first open.
+    StartupDiagnostic(String),
     /// Writer confirmed a barrier or name change.
     Saved(String),
     /// The skill instructions are confirmed in the active context.
@@ -28,6 +30,8 @@ pub enum SessionNotice {
 
 /// Controls shared with the context during explicit integration runs.
 pub(crate) struct Sessions {
+    /// Display-only notices from initial skill and subagent discovery.
+    pub(crate) startup_diagnostics: Vec<String>,
     /// Fresh workspace instructions for /new, independent of startup restore.
     pub(crate) initial: Vec<agent_oxide::Message>,
     /// Session namespace selected by configuration.
@@ -48,6 +52,7 @@ impl Sessions {
         Self {
             store: Arc::new(JsonlStore::new(directory)),
             initial: Vec::new(),
+            startup_diagnostics: Vec::new(),
             stop: watch::channel(false).0,
             shell_context: Default::default(),
             replies,
@@ -250,6 +255,11 @@ pub(super) async fn drive(
         SavedTools::read(&snapshot)?.install(inner)?;
         drop(snapshot);
         sessions.notify(SessionNotice::Opened(agent.session_id().as_str().into()));
+        // Opening rebuilds the transcript. Deliver warnings afterwards and
+        // outside the command loop so later session switches never repeat them.
+        for message in &sessions.startup_diagnostics {
+            sessions.notify(SessionNotice::StartupDiagnostic(message.clone()));
+        }
         // Accept approvals while a run owns the context. Defer external edits
         // until the run finishes, and drain those edits before any handoff.
         let mut pending = std::collections::VecDeque::new();
@@ -456,6 +466,45 @@ mod tests {
             SessionNotice::Opened(id) => id,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A recoverable local definition emits one display notice after opening.
+    /// The session writer must never receive the diagnostic text.
+    #[tokio::test]
+    async fn discovery_warning_is_displayed_once_and_never_saved()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join(".loomis/subagents");
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(
+            directory.join("review.md"),
+            "---\nname: review\ndescription: Review diff: check tests\ntools: [read]\n---\nReview.",
+        )?;
+        let runtime = Runtime::build(CoreConfig::new("unused", root.path())).await?;
+        let _events = runtime.spawn();
+        let first = opened(&runtime).await;
+        let SessionNotice::StartupDiagnostic(message) = receive(&runtime).await else {
+            return Err("expected a discovery warning".into());
+        };
+        assert!(message.contains("review.md:3:"));
+        assert!(
+            runtime
+                .ui()
+                .subagent_names
+                .iter()
+                .any(|name| name == "review")
+        );
+        runtime.send(RuntimeCommand::ClearConversation);
+        assert_ne!(opened(&runtime).await, first);
+        runtime.send(RuntimeCommand::SaveSession(None));
+        assert!(matches!(receive(&runtime).await, SessionNotice::Saved(_)));
+        runtime.shutdown_and_wait().await?;
+        let transcript = root
+            .path()
+            .join(".loomis/threads")
+            .join(format!("{first}.jsonl"));
+        assert!(!std::fs::read_to_string(transcript)?.contains("Loaded after quoting"));
+        Ok(())
     }
 
     /// Application-specific metadata can be invalid even in a structurally

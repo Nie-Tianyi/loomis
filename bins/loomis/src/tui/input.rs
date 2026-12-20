@@ -1084,6 +1084,9 @@ impl App {
                     },
                 );
             }
+            SessionNotice::StartupDiagnostic(content) => self
+                .messages
+                .push(ChatMessage::System { content, timestamp }),
             SessionNotice::SkillLoaded(name) => self.messages.push(ChatMessage::System {
                 content: format!("Loaded skill {name}."),
                 timestamp,

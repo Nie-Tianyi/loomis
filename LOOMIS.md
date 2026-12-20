@@ -240,6 +240,16 @@ read/ls/glob/grep/calculator), `enter_plan_mode`, `exit_plan_mode`, `write`
 plan is archived to `.loomis/plan/<summary>.md` so past plans are never
 overwritten. `/approve` exits plan mode.
 
+### Markdown definition loading
+
+Generate skill and subagent descriptions with `description: >-` followed by
+two-space-indented lines. Ordinary YAML strings remain supported. The
+framework retries an unquoted colon in a plain description in memory and
+warns about possible Rust attributes lost to YAML comments. Other invalid
+definitions are skipped. Forward discovery diagnostics after the initial
+session opens through `SessionNotice::StartupDiagnostic`. Keep these messages
+out of session history and model prompts.
+
 ### Skills system
 Skills provide reusable domain knowledge and specialized instructions as
 System messages. Three components work together:
