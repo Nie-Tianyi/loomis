@@ -62,7 +62,11 @@ impl LsTool {
         Self { fs }
     }
 
-    fn execute_stream(&self, args: LsArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        args: LsArgs,
+        _ctx: &agent_oxide::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         let path = args.path.as_deref().filter(|s| !s.is_empty());
         let path_label = path.unwrap_or(".");
 
@@ -157,7 +161,9 @@ mod tests {
     #[test]
     fn test_ls_root_empty() {
         let (_dir, tool) = setup();
-        let result = Tool::execute_stream(&tool, r#"{}"#).unwrap().poll_done();
+        let result = Tool::execute_stream(&tool, r#"{}"#, &agent_oxide::ToolContext::default())
+            .unwrap()
+            .poll_done();
         assert!(result.contains("(empty directory)"));
     }
 
@@ -167,7 +173,9 @@ mod tests {
         write_file(&dir, "foo.txt", "hello");
         std::fs::create_dir(dir.path().join("bar")).unwrap();
 
-        let result = Tool::execute_stream(&tool, r#"{}"#).unwrap().poll_done();
+        let result = Tool::execute_stream(&tool, r#"{}"#, &agent_oxide::ToolContext::default())
+            .unwrap()
+            .poll_done();
         // Directories first
         let lines: Vec<&str> = result.lines().collect();
         assert_eq!(lines.len(), 2);
@@ -183,9 +191,13 @@ mod tests {
         write_file(&dir, "sub/a.txt", "");
         write_file(&dir, "sub/b.txt", "");
 
-        let result = Tool::execute_stream(&tool, r#"{"path": "sub"}"#)
-            .unwrap()
-            .poll_done();
+        let result = Tool::execute_stream(
+            &tool,
+            r#"{"path": "sub"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap()
+        .poll_done();
         assert!(result.contains("a.txt"));
         assert!(result.contains("b.txt"));
     }
@@ -195,7 +207,12 @@ mod tests {
         let (dir, tool) = setup();
         write_file(&dir, "file.txt", "");
 
-        let err = Tool::execute_stream(&tool, r#"{"path": "file.txt"}"#).unwrap_err();
+        let err = Tool::execute_stream(
+            &tool,
+            r#"{"path": "file.txt"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 
@@ -203,7 +220,9 @@ mod tests {
     fn test_ls_without_path_param() {
         let (_dir, tool) = setup();
         // Omitting path should list the root directory
-        let result = Tool::execute_stream(&tool, "{}").unwrap().poll_done();
+        let result = Tool::execute_stream(&tool, "{}", &agent_oxide::ToolContext::default())
+            .unwrap()
+            .poll_done();
         assert!(result.contains("(empty directory)"));
     }
 }

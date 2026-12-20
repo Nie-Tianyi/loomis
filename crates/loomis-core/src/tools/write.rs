@@ -65,7 +65,11 @@ impl WriteTool {
         Self { fs }
     }
 
-    fn execute_stream(&self, args: WriteArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        args: WriteArgs,
+        _ctx: &agent_oxide::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         tracing::debug!(path = %args.file_path, bytes = args.content.len(), "Writing file");
         // Validate and write synchronously first (errors surface immediately).
         self.fs.write(&args.file_path, &args.content).map_err(|e| {
@@ -181,6 +185,7 @@ mod tests {
         let stream = Tool::execute_stream(
             &tool,
             r#"{"file_path": "hello.txt", "content": "hello world"}"#,
+            &agent_oxide::ToolContext::default(),
         )
         .unwrap();
         let output = stream_done(stream).await;
@@ -193,11 +198,21 @@ mod tests {
     async fn test_write_overwrite() {
         let (dir, tool) = setup();
         stream_done(
-            Tool::execute_stream(&tool, r#"{"file_path": "f.txt", "content": "old"}"#).unwrap(),
+            Tool::execute_stream(
+                &tool,
+                r#"{"file_path": "f.txt", "content": "old"}"#,
+                &agent_oxide::ToolContext::default(),
+            )
+            .unwrap(),
         )
         .await;
         stream_done(
-            Tool::execute_stream(&tool, r#"{"file_path": "f.txt", "content": "new"}"#).unwrap(),
+            Tool::execute_stream(
+                &tool,
+                r#"{"file_path": "f.txt", "content": "new"}"#,
+                &agent_oxide::ToolContext::default(),
+            )
+            .unwrap(),
         )
         .await;
         assert_eq!(read_file(&dir, "f.txt"), "new");
@@ -210,6 +225,7 @@ mod tests {
             Tool::execute_stream(
                 &tool,
                 r#"{"file_path": "a/b/c/file.txt", "content": "deep"}"#,
+                &agent_oxide::ToolContext::default(),
             )
             .unwrap(),
         )
@@ -221,7 +237,12 @@ mod tests {
     async fn test_write_empty_content() {
         let (dir, tool) = setup();
         stream_done(
-            Tool::execute_stream(&tool, r#"{"file_path": "empty.txt", "content": ""}"#).unwrap(),
+            Tool::execute_stream(
+                &tool,
+                r#"{"file_path": "empty.txt", "content": ""}"#,
+                &agent_oxide::ToolContext::default(),
+            )
+            .unwrap(),
         )
         .await;
         assert_eq!(read_file(&dir, "empty.txt"), "");
@@ -230,7 +251,12 @@ mod tests {
     #[tokio::test]
     async fn test_missing_file_path() {
         let (_dir, tool) = setup();
-        let err = Tool::execute_stream(&tool, r#"{"content": "stuff"}"#).unwrap_err();
+        let err = Tool::execute_stream(
+            &tool,
+            r#"{"content": "stuff"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 

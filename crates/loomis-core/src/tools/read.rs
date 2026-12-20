@@ -70,7 +70,11 @@ impl ReadTool {
         Self { fs }
     }
 
-    fn execute_stream(&self, args: ReadArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        args: ReadArgs,
+        _ctx: &agent_oxide::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         tracing::debug!(
             path = %args.file_path,
             offset = args.offset,
@@ -156,9 +160,13 @@ mod tests {
         let (dir, tool) = setup();
         write_file(&dir, "test.txt", "hello\nworld\n");
 
-        let result = Tool::execute_stream(&tool, r#"{"file_path": "test.txt"}"#)
-            .unwrap()
-            .poll_done();
+        let result = Tool::execute_stream(
+            &tool,
+            r#"{"file_path": "test.txt"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap()
+        .poll_done();
         assert!(result.contains("hello"));
         assert!(result.contains("world"));
     }
@@ -171,6 +179,7 @@ mod tests {
         let mut result = Tool::execute_stream(
             &tool,
             r#"{"file_path": "test.txt", "offset": 2, "limit": 2}"#,
+            &agent_oxide::ToolContext::default(),
         )
         .unwrap();
         let output = result.poll_done();
@@ -183,21 +192,28 @@ mod tests {
     #[test]
     fn test_read_not_found() {
         let (_dir, tool) = setup();
-        let err = Tool::execute_stream(&tool, r#"{"file_path": "nope.txt"}"#).unwrap_err();
+        let err = Tool::execute_stream(
+            &tool,
+            r#"{"file_path": "nope.txt"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 
     #[test]
     fn test_read_missing_field() {
         let (_dir, tool) = setup();
-        let err = Tool::execute_stream(&tool, r#"{}"#).unwrap_err();
+        let err =
+            Tool::execute_stream(&tool, r#"{}"#, &agent_oxide::ToolContext::default()).unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 
     #[test]
     fn test_read_bad_json() {
         let (_dir, tool) = setup();
-        let err = Tool::execute_stream(&tool, "garbage").unwrap_err();
+        let err = Tool::execute_stream(&tool, "garbage", &agent_oxide::ToolContext::default())
+            .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 }

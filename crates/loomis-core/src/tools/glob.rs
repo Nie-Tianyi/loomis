@@ -58,7 +58,11 @@ impl GlobTool {
         Self { fs }
     }
 
-    fn execute_stream(&self, args: GlobArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        args: GlobArgs,
+        _ctx: &agent_oxide::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         tracing::debug!(pattern = %args.pattern, "Globbing files");
         let files = self.fs.glob(&args.pattern).map_err(|e| {
             tracing::warn!(pattern = %args.pattern, error = %e, "Glob failed");
@@ -125,9 +129,13 @@ mod tests {
         write_file(&dir, "lib.rs", "");
         write_file(&dir, "Cargo.toml", "");
 
-        let result = Tool::execute_stream(&tool, r#"{"pattern": "*.rs"}"#)
-            .unwrap()
-            .poll_done();
+        let result = Tool::execute_stream(
+            &tool,
+            r#"{"pattern": "*.rs"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap()
+        .poll_done();
         assert!(result.contains("lib.rs"));
         assert!(result.contains("main.rs"));
         assert!(!result.contains("Cargo.toml"));
@@ -140,9 +148,13 @@ mod tests {
         write_file(&dir, "src/deep/b.rs", "");
         write_file(&dir, "tests/c.rs", "");
 
-        let result = Tool::execute_stream(&tool, r#"{"pattern": "**/*.rs"}"#)
-            .unwrap()
-            .poll_done();
+        let result = Tool::execute_stream(
+            &tool,
+            r#"{"pattern": "**/*.rs"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap()
+        .poll_done();
         let normalized = result.replace('\\', "/");
         assert!(normalized.contains("src/a.rs"));
         assert!(normalized.contains("src/deep/b.rs"));
@@ -152,16 +164,21 @@ mod tests {
     #[test]
     fn test_glob_no_match() {
         let (_dir, tool) = setup();
-        let result = Tool::execute_stream(&tool, r#"{"pattern": "*.nonexistent"}"#)
-            .unwrap()
-            .poll_done();
+        let result = Tool::execute_stream(
+            &tool,
+            r#"{"pattern": "*.nonexistent"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap()
+        .poll_done();
         assert_eq!(result, "No files matched.");
     }
 
     #[test]
     fn test_missing_pattern() {
         let (_dir, tool) = setup();
-        let err = Tool::execute_stream(&tool, r#"{}"#).unwrap_err();
+        let err =
+            Tool::execute_stream(&tool, r#"{}"#, &agent_oxide::ToolContext::default()).unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 }

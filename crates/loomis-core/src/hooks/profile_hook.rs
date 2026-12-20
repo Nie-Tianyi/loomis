@@ -133,6 +133,7 @@ impl<C: LLMClient> AgentHook for ProfileHook<C> {
         &self,
         _session_id: &str,
         tool_call: &ToolCall,
+        _ctx: &agent_oxide::ToolContext,
     ) -> Result<(), agent_oxide::engine::AgentError> {
         let mut store = self.store.write().expect("profile store lock poisoned");
 
@@ -544,15 +545,18 @@ mod tests {
         let tc = dummy_tool_call("read");
 
         // Simulate: call -> success, call -> failure, call -> success.
-        hook.before_tool_call("test", &tc).unwrap();
+        hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+            .unwrap();
         hook.after_tool_call("test", &tc, "output");
         // total=1, success=1, fail=0
 
-        hook.before_tool_call("test", &tc).unwrap();
+        hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+            .unwrap();
         hook.on_tool_failed("test", &tc, "permission denied");
         // total=2, success=1, fail=1
 
-        hook.before_tool_call("test", &tc).unwrap();
+        hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+            .unwrap();
         hook.after_tool_call("test", &tc, "output");
         // total=3, success=2, fail=1
 
@@ -572,13 +576,16 @@ mod tests {
         let read_tc = dummy_tool_call("read");
         let edit_tc = dummy_tool_call("edit");
 
-        hook.before_tool_call("test", &read_tc).unwrap();
+        hook.before_tool_call("test", &read_tc, &agent_oxide::ToolContext::default())
+            .unwrap();
         hook.after_tool_call("test", &read_tc, "");
 
-        hook.before_tool_call("test", &edit_tc).unwrap();
+        hook.before_tool_call("test", &edit_tc, &agent_oxide::ToolContext::default())
+            .unwrap();
         hook.after_tool_call("test", &edit_tc, "");
 
-        hook.before_tool_call("test", &edit_tc).unwrap();
+        hook.before_tool_call("test", &edit_tc, &agent_oxide::ToolContext::default())
+            .unwrap();
         hook.on_tool_failed("test", &edit_tc, "");
 
         let store = hook.store.read().unwrap();
@@ -593,7 +600,8 @@ mod tests {
 
         let tc = dummy_tool_call("shell");
         // call but never succeed or fail (e.g. rejected by SandboxHook)
-        hook.before_tool_call("test", &tc).unwrap();
+        hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+            .unwrap();
 
         let store = hook.store.read().unwrap();
         let stats = store.profile.tool_stats.get("shell").unwrap();

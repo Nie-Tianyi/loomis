@@ -2,7 +2,7 @@
 //! exit plan mode.
 //!
 //! When the tool is called, it reads the plan file, presents its content
-//! to the user via an interactive prompt ([`InterventionRequired`]), and
+//! to the user via an interactive prompt ([`InterventionRequired`](agent_oxide::AgentEvent::InterventionRequired)), and
 //! waits for approval.  If approved, the plan is **archived** to
 //! `.loomis/plan/<summary>.md` and plan mode is deactivated.
 //!
@@ -14,14 +14,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use agent_oxide::engine::AgentEvent;
 use agent_oxide::tools::{ProgressStream, ToolError, tool};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::sync::mpsc;
 
-use agent_oxide::engine::ResponseRouter;
-use agent_oxide::engine::intervention::{self, InterventionError};
+use agent_oxide::engine::intervention::InterventionError;
 
 use crate::hooks::PlanModeState;
 
@@ -165,33 +162,23 @@ pub struct ExitPlanModeTool {
     plan_file_path: PathBuf,
     /// Directory where approved plans are archived (`.loomis/plan/`).
     plan_dir: PathBuf,
-    /// Sender for agent events — used to emit InterventionRequired.
-    agent_tx: mpsc::UnboundedSender<AgentEvent>,
-    /// Shared router for receiving the user's response.
-    response_router: Arc<ResponseRouter>,
 }
 
 impl ExitPlanModeTool {
-    /// Creates a new tool that shares the given plan-mode state, response
-    /// router, and the agent-event channel (needed to emit
-    /// `InterventionRequired`).
-    pub fn new(
-        plan_mode: Arc<PlanModeState>,
-        plan_file_path: PathBuf,
-        plan_dir: PathBuf,
-        response_router: Arc<ResponseRouter>,
-        agent_tx: mpsc::UnboundedSender<AgentEvent>,
-    ) -> Self {
+    /// Share plan state and paths. The engine supplies the UI for each call.
+    pub fn new(plan_mode: Arc<PlanModeState>, plan_file_path: PathBuf, plan_dir: PathBuf) -> Self {
         Self {
             plan_mode,
             plan_file_path,
             plan_dir,
-            agent_tx,
-            response_router,
         }
     }
 
-    fn execute_stream(&self, _args: ExitPlanModeArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        _args: ExitPlanModeArgs,
+        ctx: &agent_oxide::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         // Guard: must be in plan mode.
         if !self.plan_mode.active.load(Ordering::SeqCst) {
             tracing::warn!("exit_plan_mode called while not in plan mode");
@@ -220,10 +207,7 @@ impl ExitPlanModeTool {
             self.plan_file_path.display()
         );
 
-        // Delegate the common request/response plumbing to the shared helper.
-        let response = intervention::request_intervention(
-            &self.response_router,
-            &self.agent_tx,
+        let response = ctx.request_intervention(
             "Approve Plan?".into(),
             description,
             vec!["Approve".into(), "Suggest changes…".into(), "Cancel".into()],
@@ -366,24 +350,11 @@ mod tests {
         tmp.join(".loomis").join("plan")
     }
 
-    fn make_router() -> Arc<ResponseRouter> {
-        Arc::new(ResponseRouter::new())
-    }
-
-    /// A live event channel — the tool now requires the sender at
-    /// construction (no more back-door `set_agent_tx`).
-    fn make_agent_tx() -> mpsc::UnboundedSender<AgentEvent> {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        tx
-    }
-
     fn make_tool() -> ExitPlanModeTool {
         ExitPlanModeTool::new(
             Arc::new(PlanModeState::default()),
             make_plan_file(),
             make_plan_dir(),
-            make_router(),
-            make_agent_tx(),
         )
     }
 
@@ -410,11 +381,10 @@ mod tests {
             Arc::new(PlanModeState::default()), // active defaults to false
             make_plan_file(),
             make_plan_dir(),
-            make_router(),
-            make_agent_tx(),
         );
 
-        let err = Tool::execute_stream(&tool, "{}").unwrap_err();
+        let err =
+            Tool::execute_stream(&tool, "{}", &agent_oxide::ToolContext::default()).unwrap_err();
         assert!(
             matches!(err, ToolError::Execution(ref msg) if msg.contains("Not in plan mode")),
             "expected 'Not in plan mode' error, got: {err:?}"
@@ -423,13 +393,23 @@ mod tests {
 
     #[test]
     fn test_invalid_json_rejected() {
-        let err = Tool::execute_stream(&make_tool(), "garbage").unwrap_err();
+        let err = Tool::execute_stream(
+            &make_tool(),
+            "garbage",
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 
     #[test]
     fn test_extra_field_rejected() {
-        let err = Tool::execute_stream(&make_tool(), r#"{"extra": true}"#).unwrap_err();
+        let err = Tool::execute_stream(
+            &make_tool(),
+            r#"{"extra": true}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 }

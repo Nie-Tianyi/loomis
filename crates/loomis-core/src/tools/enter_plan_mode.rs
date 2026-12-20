@@ -70,7 +70,11 @@ impl EnterPlanModeTool {
         }
     }
 
-    fn execute_stream(&self, _args: EnterPlanModeArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        _args: EnterPlanModeArgs,
+        _ctx: &agent_oxide::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         if self.plan_mode.active.load(Ordering::SeqCst) {
             tracing::info!(
                 plan_file = %self.plan_file_path.display(),
@@ -156,7 +160,8 @@ mod tests {
         let tool = EnterPlanModeTool::new(state.clone(), plan_file);
 
         assert!(!state.active.load(Ordering::SeqCst));
-        let mut stream = Tool::execute_stream(&tool, "{}").unwrap();
+        let mut stream =
+            Tool::execute_stream(&tool, "{}", &agent_oxide::ToolContext::default()).unwrap();
         use futures_util::StreamExt;
         let progress = futures_executor::block_on(stream.next());
         match progress {
@@ -175,7 +180,8 @@ mod tests {
         state.active.store(true, Ordering::SeqCst);
         let tool = EnterPlanModeTool::new(state.clone(), plan_file);
 
-        let mut stream = Tool::execute_stream(&tool, "{}").unwrap();
+        let mut stream =
+            Tool::execute_stream(&tool, "{}", &agent_oxide::ToolContext::default()).unwrap();
         use futures_util::StreamExt;
         let progress = futures_executor::block_on(stream.next());
         match progress {
@@ -191,7 +197,8 @@ mod tests {
     fn test_invalid_json_rejected() {
         let plan_file = make_plan_file();
         let tool = EnterPlanModeTool::new(Arc::new(PlanModeState::default()), plan_file);
-        let err = Tool::execute_stream(&tool, "garbage").unwrap_err();
+        let err = Tool::execute_stream(&tool, "garbage", &agent_oxide::ToolContext::default())
+            .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 }

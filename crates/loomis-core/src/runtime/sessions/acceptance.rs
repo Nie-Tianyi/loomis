@@ -269,6 +269,100 @@ async fn compact_restart_and_continue() -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+/// Two tools share a reply router. Verify that each persisted result owns only
+/// its own request ID, regardless of which prompt reaches the UI first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_question_and_plan_approval_keep_distinct_replies()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut config = CoreConfig::new("fixture", root.path());
+    config.test_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    let runtime = Runtime::build(config).await?;
+    let mut events = runtime.spawn();
+    let id = super::tests::opened(&runtime).await;
+    runtime.set_plan_mode(true);
+    std::fs::write(root.path().join(".loomis/plan.md"), "# Test plan")?;
+
+    // Different option indices make a swapped reply visible in both output and replay.
+    let question = json!({"question":"Choose","options":["first","second"]});
+    let group = json!({"tool_calls":[
+        {"id":"question","index":0,"type":"function","function":{"name":"ask_user_question","arguments":question.to_string()}},
+        {"id":"plan","index":1,"type":"function","function":{"name":"exit_plan_mode","arguments":"{}"}}
+    ]});
+    let mut replies = std::collections::HashMap::new();
+    runtime.run_agent("review".into());
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+        exchange(&listener, "200 OK", response(group, "tool_calls", false)).await?;
+        while replies.len() < 2 {
+            match events.recv().await {
+                Some(AgentEvent::InterventionRequired(prompt)) => {
+                    let (call, choice) = match prompt.title.as_str() {
+                        "Choose" => ("question", 1),
+                        "Approve Plan?" => ("plan", 0),
+                        _ => return Err("unexpected prompt".into()),
+                    };
+                    replies.insert(call, (prompt.request_id.clone(), choice));
+                    runtime.respond_intervention(
+                        prompt.request_id,
+                        crate::InterventionResponse {
+                            chosen: Some(choice),
+                            custom_text: None,
+                        },
+                    );
+                }
+                None | Some(AgentEvent::Done) => return Err("missing prompt".into()),
+                _ => {}
+            }
+        }
+        exchange(
+            &listener,
+            "200 OK",
+            response(json!({"content":"done"}), "stop", false),
+        )
+        .await?;
+        done(&mut events).await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await;
+    // Release blocked tools even when a broken route makes the exchange time out.
+    runtime.shutdown_and_wait().await?;
+    outcome??;
+    assert!(!runtime.plan_mode_active());
+    let store = JsonlStore::new(root.path().join(".loomis/threads"));
+    let history = load_trajectory(&store, id.parse()?).await?;
+    for (_, event) in history.events() {
+        if let EventKind::ToolResult {
+            message,
+            execution,
+            status,
+            ..
+        } = &event.kind
+        {
+            let call = message
+                .body
+                .tool_call_id
+                .as_deref()
+                .ok_or("missing call ID")?;
+            let (request, choice) = replies.remove(call).ok_or("unexpected result")?;
+            assert_eq!(*status, ToolStatus::Succeeded);
+            let [record] = execution.interventions.as_slice() else {
+                return Err("expected one intervention per tool".into());
+            };
+            assert_eq!(record.request_id, request);
+            assert_eq!(
+                record.outcome,
+                agent_oxide::events::InterventionOutcome::Selected(choice)
+            );
+            if call == "question" {
+                assert_eq!(message.body.content, "second");
+            }
+        }
+    }
+    assert!(replies.is_empty());
+    Ok(())
+}
+
 /// The question waits synchronously inside one of two parallel tools. A
 /// switch must release the router, drain both results, then reset the UI.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

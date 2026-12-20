@@ -66,7 +66,11 @@ impl GrepTool {
         Self { fs }
     }
 
-    fn execute_stream(&self, args: GrepArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        args: GrepArgs,
+        _ctx: &agent_oxide::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         tracing::debug!(
             pattern = %args.pattern,
             path_glob = args.path_glob.as_deref(),
@@ -146,9 +150,13 @@ mod tests {
             "fn main() {\n    let x = 1;\n}\nfn test() {}\n",
         );
 
-        let result = Tool::execute_stream(&tool, r#"{"pattern": "fn "}"#)
-            .unwrap()
-            .poll_done();
+        let result = Tool::execute_stream(
+            &tool,
+            r#"{"pattern": "fn "}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap()
+        .poll_done();
         assert!(result.contains("fn main()"));
         assert!(result.contains("fn test()"));
         assert!(!result.contains("let x"));
@@ -160,10 +168,13 @@ mod tests {
         write_file(&dir, "src/lib.rs", "pub fn add() {}");
         write_file(&dir, "tests/test.rs", "fn it_works() {}");
 
-        let result =
-            Tool::execute_stream(&tool, r#"{"pattern": "fn", "path_glob": "src/**/*.rs"}"#)
-                .unwrap()
-                .poll_done();
+        let result = Tool::execute_stream(
+            &tool,
+            r#"{"pattern": "fn", "path_glob": "src/**/*.rs"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap()
+        .poll_done();
         let normalized = result.replace('\\', "/");
         assert!(normalized.contains("src/lib.rs"));
         assert!(!normalized.contains("tests/"));
@@ -174,23 +185,33 @@ mod tests {
         let (dir, tool) = setup();
         write_file(&dir, "f.txt", "hello world\n");
 
-        let result = Tool::execute_stream(&tool, r#"{"pattern": "NOMATCH"}"#)
-            .unwrap()
-            .poll_done();
+        let result = Tool::execute_stream(
+            &tool,
+            r#"{"pattern": "NOMATCH"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap()
+        .poll_done();
         assert!(result.contains("No matches"));
     }
 
     #[test]
     fn test_grep_invalid_regex() {
         let (_dir, tool) = setup();
-        let err = Tool::execute_stream(&tool, r#"{"pattern": "[unclosed"}"#).unwrap_err();
+        let err = Tool::execute_stream(
+            &tool,
+            r#"{"pattern": "[unclosed"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 
     #[test]
     fn test_missing_pattern() {
         let (_dir, tool) = setup();
-        let err = Tool::execute_stream(&tool, r#"{}"#).unwrap_err();
+        let err =
+            Tool::execute_stream(&tool, r#"{}"#, &agent_oxide::ToolContext::default()).unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 
@@ -199,9 +220,13 @@ mod tests {
         let (dir, tool) = setup();
         write_file(&dir, "test.rs", "fn hello() {\n    println!();\n}\n");
 
-        let result = Tool::execute_stream(&tool, r#"{"pattern": "fn"}"#)
-            .unwrap()
-            .poll_done();
+        let result = Tool::execute_stream(
+            &tool,
+            r#"{"pattern": "fn"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap()
+        .poll_done();
         // Format: file_path:line_number: line_content
         assert!(result.contains("test.rs:1: fn hello()"));
     }

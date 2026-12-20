@@ -176,6 +176,7 @@ impl AgentHook for PlanModeHook {
         &self,
         _session_id: &str,
         tool_call: &ToolCall,
+        _ctx: &agent_oxide::ToolContext,
     ) -> Result<(), agent_oxide::engine::AgentError> {
         if !self.plan_mode.active.load(Ordering::SeqCst) {
             return Ok(());
@@ -356,14 +357,20 @@ mod tests {
     fn test_read_tool_allowed_in_plan_mode() {
         let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         let tc = make_tool_call("read", r#"{"file_path":"src/main.rs"}"#);
-        assert!(hook.before_tool_call("test", &tc).is_ok());
+        assert!(
+            hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .is_ok()
+        );
     }
 
     #[test]
     fn test_write_tool_blocked_for_non_plan_file() {
         let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         let tc = make_tool_call("write", &make_write_args("src/main.rs"));
-        assert!(hook.before_tool_call("test", &tc).is_err());
+        assert!(
+            hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .is_err()
+        );
     }
 
     #[test]
@@ -387,7 +394,10 @@ mod tests {
             abs_path.replace('\\', "/")
         );
         let tc = make_tool_call("write", &args);
-        assert!(hook.before_tool_call("test", &tc).is_ok());
+        assert!(
+            hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .is_ok()
+        );
 
         // Clean up.
         let _ = std::fs::remove_dir_all(&tmp);
@@ -400,14 +410,20 @@ mod tests {
             "edit",
             r#"{"file_path":"src/main.rs","old_string":"x","new_string":"y"}"#,
         );
-        assert!(hook.before_tool_call("test", &tc).is_err());
+        assert!(
+            hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .is_err()
+        );
     }
 
     #[test]
     fn test_shell_blocked_in_plan_mode() {
         let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         let tc = make_tool_call("shell", r#"{"command":"ls"}"#);
-        assert!(hook.before_tool_call("test", &tc).is_err());
+        assert!(
+            hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .is_err()
+        );
     }
 
     #[test]
@@ -438,7 +454,8 @@ mod tests {
         ] {
             let tc = make_tool_call(name, args);
             assert!(
-                hook.before_tool_call("test", &tc).is_ok(),
+                hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                    .is_ok(),
                 "tool '{name}' should be allowed when not in plan mode"
             );
         }
@@ -457,7 +474,10 @@ mod tests {
             "investigator",
             r#"{"description":"research","prompt":"explore"}"#,
         );
-        assert!(hook.before_tool_call("test", &tc).is_ok());
+        assert!(
+            hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .is_ok()
+        );
     }
 
     #[test]
@@ -471,7 +491,10 @@ mod tests {
             &[("sheller", &["read", "shell"])],
         );
         let tc = make_tool_call("sheller", r#"{"description":"x","prompt":"run"}"#);
-        assert!(hook.before_tool_call("test", &tc).is_err());
+        assert!(
+            hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .is_err()
+        );
     }
 
     #[test]
@@ -484,7 +507,10 @@ mod tests {
             &[("thinker", &[])],
         );
         let tc = make_tool_call("thinker", r#"{"description":"x","prompt":"think"}"#);
-        assert!(hook.before_tool_call("test", &tc).is_ok());
+        assert!(
+            hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .is_ok()
+        );
     }
 
     #[test]
@@ -493,7 +519,10 @@ mod tests {
         // unknown-tool arm — conservative block.
         let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         let tc = make_tool_call("investigator", r#"{"description":"x","prompt":"y"}"#);
-        assert!(hook.before_tool_call("test", &tc).is_err());
+        assert!(
+            hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .is_err()
+        );
     }
 
     // ── System message injection tests ─────────────────────────────────────
@@ -604,13 +633,18 @@ mod tests {
     fn test_todo_and_ask_user_question_allowed_in_plan_mode() {
         let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         assert!(
-            hook.before_tool_call("test", &make_tool_call("todo", r#"{"todos":[]}"#))
-                .is_ok()
+            hook.before_tool_call(
+                "test",
+                &make_tool_call("todo", r#"{"todos":[]}"#),
+                &agent_oxide::ToolContext::default()
+            )
+            .is_ok()
         );
         assert!(
             hook.before_tool_call(
                 "test",
-                &make_tool_call("ask_user_question", r#"{"questions":[]}"#)
+                &make_tool_call("ask_user_question", r#"{"questions":[]}"#),
+                &agent_oxide::ToolContext::default()
             )
             .is_ok()
         );
@@ -620,12 +654,20 @@ mod tests {
     fn test_enter_and_exit_plan_mode_allowed_when_active() {
         let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         assert!(
-            hook.before_tool_call("test", &make_tool_call("enter_plan_mode", "{}"))
-                .is_ok()
+            hook.before_tool_call(
+                "test",
+                &make_tool_call("enter_plan_mode", "{}"),
+                &agent_oxide::ToolContext::default()
+            )
+            .is_ok()
         );
         assert!(
-            hook.before_tool_call("test", &make_tool_call("exit_plan_mode", "{}"))
-                .is_ok()
+            hook.before_tool_call(
+                "test",
+                &make_tool_call("exit_plan_mode", "{}"),
+                &agent_oxide::ToolContext::default()
+            )
+            .is_ok()
         );
     }
 
@@ -633,8 +675,12 @@ mod tests {
     fn test_unknown_tool_blocked_in_plan_mode() {
         let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         assert!(
-            hook.before_tool_call("test", &make_tool_call("unknown_tool", r#"{}"#))
-                .is_err()
+            hook.before_tool_call(
+                "test",
+                &make_tool_call("unknown_tool", r#"{}"#),
+                &agent_oxide::ToolContext::default()
+            )
+            .is_err()
         );
     }
 }

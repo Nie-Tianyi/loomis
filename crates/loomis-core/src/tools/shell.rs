@@ -100,7 +100,11 @@ impl ShellTool {
         }
     }
 
-    fn execute_stream(&self, args: ShellArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        args: ShellArgs,
+        _ctx: &agent_oxide::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         let command = args.command;
         if command.trim().is_empty() {
             return Err(ToolError::InvalidArgs(
@@ -199,9 +203,13 @@ mod tests {
     #[test]
     fn test_execute_echo() {
         let tool = make_tool();
-        let result = Tool::execute_stream(&tool, r#"{"command": "echo hello"}"#)
-            .unwrap()
-            .poll_done();
+        let result = Tool::execute_stream(
+            &tool,
+            r#"{"command": "echo hello"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap()
+        .poll_done();
         assert!(result.contains("hello"), "got: {result}");
     }
 
@@ -217,6 +225,7 @@ mod tests {
         let result = Tool::execute_stream(
             &tool,
             r#"{"command": "findstr /n /c:\"alpha beta\" probe.txt"}"#,
+            &agent_oxide::ToolContext::default(),
         )
         .unwrap()
         .poll_done();
@@ -231,9 +240,13 @@ mod tests {
         let expected = "\"hello world\"";
         #[cfg(not(target_os = "windows"))]
         let expected = "hello world";
-        let result = Tool::execute_stream(&tool, r#"{"command": "echo \"hello world\""}"#)
-            .unwrap()
-            .poll_done();
+        let result = Tool::execute_stream(
+            &tool,
+            r#"{"command": "echo \"hello world\""}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap()
+        .poll_done();
         let trimmed = result.trim();
         assert_eq!(trimmed, expected, "got: {result}");
         assert!(
@@ -249,7 +262,9 @@ mod tests {
         let cmd = r#"{"command": "echo %cd%"}"#;
         #[cfg(not(target_os = "windows"))]
         let cmd = r#"{"command": "pwd"}"#;
-        let result = Tool::execute_stream(&tool, cmd).unwrap().poll_done();
+        let result = Tool::execute_stream(&tool, cmd, &agent_oxide::ToolContext::default())
+            .unwrap()
+            .poll_done();
         assert!(!result.is_empty());
     }
 
@@ -262,7 +277,9 @@ mod tests {
         #[cfg(not(target_os = "windows"))]
         let cmd = r#"{"command": "exit 42"}"#;
 
-        let result = Tool::execute_stream(&tool, cmd).unwrap().poll_done();
+        let result = Tool::execute_stream(&tool, cmd, &agent_oxide::ToolContext::default())
+            .unwrap()
+            .poll_done();
         // Should mention the exit code
         assert!(
             result.contains("exit code") || result.contains("42"),
@@ -281,7 +298,9 @@ mod tests {
         #[cfg(not(target_os = "windows"))]
         let cmd = r#"{"command": "echo boom >&2; exit 3"}"#;
 
-        let result = Tool::execute_stream(&tool, cmd).unwrap().poll_done();
+        let result = Tool::execute_stream(&tool, cmd, &agent_oxide::ToolContext::default())
+            .unwrap()
+            .poll_done();
         let marker = result
             .find("[FAILED — exit code: 3]")
             .expect("FAILED marker");
@@ -295,7 +314,11 @@ mod tests {
     #[test]
     fn test_execute_missing_command() {
         let tool = make_tool();
-        let result = Tool::execute_stream(&tool, r#"{"timeout_secs": 5}"#);
+        let result = Tool::execute_stream(
+            &tool,
+            r#"{"timeout_secs": 5}"#,
+            &agent_oxide::ToolContext::default(),
+        );
         match result {
             Err(ToolError::InvalidArgs(msg)) => {
                 assert!(msg.contains("command"), "got: {msg}");
@@ -307,7 +330,11 @@ mod tests {
     #[test]
     fn test_execute_empty_command() {
         let tool = make_tool();
-        let result = Tool::execute_stream(&tool, r#"{"command": "   "}"#);
+        let result = Tool::execute_stream(
+            &tool,
+            r#"{"command": "   "}"#,
+            &agent_oxide::ToolContext::default(),
+        );
         match result {
             Err(ToolError::InvalidArgs(msg)) => {
                 assert!(msg.contains("command"), "got: {msg}");
@@ -319,7 +346,7 @@ mod tests {
     #[test]
     fn test_execute_bad_json() {
         let tool = make_tool();
-        let result = Tool::execute_stream(&tool, "not json");
+        let result = Tool::execute_stream(&tool, "not json", &agent_oxide::ToolContext::default());
         match result {
             Err(ToolError::InvalidArgs(msg)) => {
                 assert!(msg.contains("invalid args"), "got: {msg}");
@@ -337,7 +364,9 @@ mod tests {
         #[cfg(not(target_os = "windows"))]
         let cmd = r#"{"command": "true"}"#;
 
-        let result = Tool::execute_stream(&tool, cmd).unwrap().poll_done();
+        let result = Tool::execute_stream(&tool, cmd, &agent_oxide::ToolContext::default())
+            .unwrap()
+            .poll_done();
         // Should indicate the command ran even though there's no output
         assert!(
             result.contains("no output") || result.is_empty(),
@@ -348,9 +377,12 @@ mod tests {
     #[test]
     fn test_execute_with_timeout_in_args() {
         let tool = make_tool();
-        let mut result =
-            Tool::execute_stream(&tool, r#"{"command": "echo fast", "timeout_secs": 10}"#)
-                .expect("should succeed");
+        let mut result = Tool::execute_stream(
+            &tool,
+            r#"{"command": "echo fast", "timeout_secs": 10}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .expect("should succeed");
         let output = result.poll_done();
         assert!(output.contains("fast"), "got: {output}");
     }
@@ -364,7 +396,9 @@ mod tests {
         #[cfg(not(target_os = "windows"))]
         let cmd = r#"{"command": "echo error text >&2"}"#;
 
-        let result = Tool::execute_stream(&tool, cmd).unwrap().poll_done();
+        let result = Tool::execute_stream(&tool, cmd, &agent_oxide::ToolContext::default())
+            .unwrap()
+            .poll_done();
         assert!(result.contains("error text"), "got: {result}");
     }
 }

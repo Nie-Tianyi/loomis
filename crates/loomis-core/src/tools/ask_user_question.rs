@@ -17,17 +17,13 @@
 //! | Options | Fixed (Approve/Deny/Other) | LLM-defined |
 //! | Timeout | 2 minutes | 5 minutes |
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use agent_oxide::engine::AgentEvent;
 use agent_oxide::tools::{ProgressStream, ToolError, tool};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::sync::mpsc;
 
-use agent_oxide::engine::ResponseRouter;
-use agent_oxide::engine::intervention::{self, InterventionError};
+use agent_oxide::engine::intervention::InterventionError;
 
 // ── Args ────────────────────────────────────────────────────────────────────
 
@@ -100,39 +96,22 @@ pub(crate) struct AskUserQuestionArgs {
          - Asking for information that doesn't affect your next action",
     args = AskUserQuestionArgs
 )]
-pub struct AskUserQuestionTool {
-    /// Sender for agent events — used to emit InterventionRequired.
-    agent_tx: mpsc::UnboundedSender<AgentEvent>,
-    /// Shared router for receiving the user's response.
-    response_router: Arc<ResponseRouter>,
-}
+pub struct AskUserQuestionTool;
 
 impl AskUserQuestionTool {
-    /// Creates a new tool that shares the given response router and the
-    /// agent-event channel (needed to emit `InterventionRequired`).
-    pub fn new(
-        response_router: Arc<ResponseRouter>,
-        agent_tx: mpsc::UnboundedSender<AgentEvent>,
-    ) -> Self {
-        Self {
-            agent_tx,
-            response_router,
-        }
-    }
-
     /// Core logic — blocks the agent task until the user responds.
-    fn execute_stream(&self, args: AskUserQuestionArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        args: AskUserQuestionArgs,
+        ctx: &agent_oxide::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         // Default to a single free-text option if none provided.
         let options: Vec<String> = args
             .options
-            .clone()
             .filter(|opts| !opts.is_empty())
             .unwrap_or_else(|| vec!["Answer…".into()]);
 
-        // Delegate the common request/response plumbing to the shared helper.
-        let response = intervention::request_intervention(
-            &self.response_router,
-            &self.agent_tx,
+        let response = ctx.request_intervention(
             args.question,
             args.description.unwrap_or_default(),
             options.clone(),
@@ -181,30 +160,19 @@ mod tests {
     use super::*;
     use agent_oxide::tools::Tool;
 
-    /// A live event channel — the tool now requires the sender at
-    /// construction (no more back-door `set_agent_tx`).
-    fn make_agent_tx() -> mpsc::UnboundedSender<AgentEvent> {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        tx
-    }
-
-    fn make_tool() -> AskUserQuestionTool {
-        AskUserQuestionTool::new(Arc::new(ResponseRouter::new()), make_agent_tx())
-    }
-
     #[test]
     fn test_name() {
-        assert_eq!(make_tool().name(), "ask_user_question");
+        assert_eq!(AskUserQuestionTool.name(), "ask_user_question");
     }
 
     #[test]
     fn test_description() {
-        assert!(make_tool().description().contains("Ask the user"));
+        assert!(AskUserQuestionTool.description().contains("Ask the user"));
     }
 
     #[test]
     fn test_parameters_schema() {
-        let params = make_tool().parameter_schema();
+        let params = AskUserQuestionTool.parameter_schema();
         assert_eq!(params["type"], "object");
         assert!(
             params["required"]
@@ -217,23 +185,33 @@ mod tests {
 
     #[test]
     fn test_invalid_json() {
-        let tool = make_tool();
-        let err = Tool::execute_stream(&tool, "garbage").unwrap_err();
+        let tool = AskUserQuestionTool;
+        let err = Tool::execute_stream(&tool, "garbage", &agent_oxide::ToolContext::default())
+            .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 
     #[test]
     fn test_missing_question_field() {
-        let tool = make_tool();
-        let err = Tool::execute_stream(&tool, r#"{"wrong": "field"}"#).unwrap_err();
+        let tool = AskUserQuestionTool;
+        let err = Tool::execute_stream(
+            &tool,
+            r#"{"wrong": "field"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 
     #[test]
     fn test_extra_field_rejected() {
-        let tool = make_tool();
-        let err =
-            Tool::execute_stream(&tool, r#"{"question": "hello", "extra": true}"#).unwrap_err();
+        let tool = AskUserQuestionTool;
+        let err = Tool::execute_stream(
+            &tool,
+            r#"{"question": "hello", "extra": true}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 }

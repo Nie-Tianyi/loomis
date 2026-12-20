@@ -79,7 +79,11 @@ pub(crate) struct CalculatorArgs {
 pub struct CalculatorTool;
 
 impl CalculatorTool {
-    fn execute_stream(&self, args: CalculatorArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        args: CalculatorArgs,
+        _ctx: &agent_oxide::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         let result = ExprEvaluator::evaluate(&args.expression).map_err(|e| {
             tracing::warn!(position = e.position, "Failed to evaluate expression");
             ToolError::Execution(format!("at position {}: {e}", e.position.unwrap_or(0)))
@@ -395,14 +399,22 @@ mod tests {
     // ── Helpers ───────────────────────────────────────────
 
     fn calc(expr: &str) -> String {
-        Tool::execute_stream(&CalculatorTool, &format!(r#"{{"expression": "{}"}}"#, expr))
-            .unwrap()
-            .poll_done()
+        Tool::execute_stream(
+            &CalculatorTool,
+            &format!(r#"{{"expression": "{}"}}"#, expr),
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap()
+        .poll_done()
     }
 
     fn calc_err(expr: &str) -> ToolError {
-        Tool::execute_stream(&CalculatorTool, &format!(r#"{{"expression": "{}"}}"#, expr))
-            .unwrap_err()
+        Tool::execute_stream(
+            &CalculatorTool,
+            &format!(r#"{{"expression": "{}"}}"#, expr),
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err()
     }
 
     // ── CalculatorTool integration tests ─────────────────────────────
@@ -483,19 +495,34 @@ mod tests {
 
     #[test]
     fn test_division_by_zero() {
-        let err = Tool::execute_stream(&CalculatorTool, r#"{"expression": "1 / 0"}"#).unwrap_err();
+        let err = Tool::execute_stream(
+            &CalculatorTool,
+            r#"{"expression": "1 / 0"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::Execution(_)));
     }
 
     #[test]
     fn test_invalid_json() {
-        let err = Tool::execute_stream(&CalculatorTool, "garbage").unwrap_err();
+        let err = Tool::execute_stream(
+            &CalculatorTool,
+            "garbage",
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 
     #[test]
     fn test_missing_expression_field() {
-        let err = Tool::execute_stream(&CalculatorTool, r#"{"wrong": "field"}"#).unwrap_err();
+        let err = Tool::execute_stream(
+            &CalculatorTool,
+            r#"{"wrong": "field"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 

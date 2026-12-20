@@ -131,7 +131,11 @@ impl TodoTool {
     /// injecting the list as a System message in `before_llm_call`, which
     /// runs after all tool results have been written to memory — avoiding
     /// the API message-ordering constraint.
-    fn execute_stream(&self, args: TodoToolArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        args: TodoToolArgs,
+        _ctx: &agent_oxide::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         // ── Validation ──────────────────────────────────────────────
         let mut in_progress_count = 0usize;
         for item in &args.todos {
@@ -249,28 +253,46 @@ mod tests {
 
     #[test]
     fn test_invalid_json() {
-        let err = Tool::execute_stream(&make_tool(), "garbage").unwrap_err();
+        let err = Tool::execute_stream(
+            &make_tool(),
+            "garbage",
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 
     #[test]
     fn test_missing_todos_field() {
-        let err = Tool::execute_stream(&make_tool(), r#"{"wrong": "field"}"#).unwrap_err();
+        let err = Tool::execute_stream(
+            &make_tool(),
+            r#"{"wrong": "field"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 
     #[test]
     fn test_extra_field_rejected() {
-        let err =
-            Tool::execute_stream(&make_tool(), r#"{"todos": [], "extra": true}"#).unwrap_err();
+        let err = Tool::execute_stream(
+            &make_tool(),
+            r#"{"todos": [], "extra": true}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 
     #[test]
     fn test_empty_list() {
-        let result = Tool::execute_stream(&make_tool(), r#"{"todos": []}"#)
-            .unwrap()
-            .poll_done();
+        let result = Tool::execute_stream(
+            &make_tool(),
+            r#"{"todos": []}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap()
+        .poll_done();
         assert!(result.contains("Cleared"));
     }
 
@@ -283,7 +305,9 @@ mod tests {
             {"content": "task 3", "status": "pending", "active_form": "Doing task 3"}
         ]}"#;
 
-        let result = Tool::execute_stream(&tool, input).unwrap().poll_done();
+        let result = Tool::execute_stream(&tool, input, &agent_oxide::ToolContext::default())
+            .unwrap()
+            .poll_done();
 
         assert!(result.contains("3 todos"));
         assert!(result.contains("completed"));
@@ -303,7 +327,8 @@ mod tests {
         let input = r#"{"todos": [
             {"content": "bad", "status": "unknown", "active_form": "???"}
         ]}"#;
-        let err = Tool::execute_stream(&make_tool(), input).unwrap_err();
+        let err = Tool::execute_stream(&make_tool(), input, &agent_oxide::ToolContext::default())
+            .unwrap_err();
         assert!(
             matches!(err, ToolError::InvalidArgs(ref msg) if msg.contains("invalid status")),
             "expected InvalidArgs with 'invalid status', got: {err:?}"
@@ -316,7 +341,8 @@ mod tests {
             {"content": "a", "status": "in_progress", "active_form": "A"},
             {"content": "b", "status": "in_progress", "active_form": "B"}
         ]}"#;
-        let err = Tool::execute_stream(&make_tool(), input).unwrap_err();
+        let err = Tool::execute_stream(&make_tool(), input, &agent_oxide::ToolContext::default())
+            .unwrap_err();
         assert!(
             matches!(err, ToolError::InvalidArgs(ref msg) if msg.contains("at most one")),
             "expected InvalidArgs with 'at most one', got: {err:?}"
@@ -331,13 +357,19 @@ mod tests {
         Tool::execute_stream(
             &tool,
             r#"{"todos": [{"content": "task", "status": "pending", "active_form": "T"}]}"#,
+            &agent_oxide::ToolContext::default(),
         )
         .unwrap();
 
         assert_eq!(tool.state.read().unwrap().len(), 1);
 
         // Clear
-        Tool::execute_stream(&tool, r#"{"todos": []}"#).unwrap();
+        Tool::execute_stream(
+            &tool,
+            r#"{"todos": []}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap();
 
         assert!(tool.state.read().unwrap().is_empty());
     }

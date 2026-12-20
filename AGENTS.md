@@ -36,6 +36,10 @@ Use read-only snapshots and `AgentHook::before_llm_call` for dynamic prompts.
 Rebuild skill, todo and plan state from the selected context. Queue local
 shell commands until the active run finishes, and drain approvals, tool work
 and terminal commits before a switch. Never write legacy snapshot files.
+This checkout requires the sibling ToolContext API (agent_oxide 13976fb).
+The runtime passes its reply router to EngineContext. Approval hooks and tool
+methods receive the same per-call ToolContext. Use ctx.request_intervention
+so cancellation releases the waiter and replay retains the decision.
 Check the sibling Cargo patch with `cargo tree -i agent_oxide` before testing.
 
 ## Build & Test
@@ -162,7 +166,7 @@ Key `AgentEvent` variants: `RunStarted`, `Token`/`ReasoningToken`,
 - **`#[tool]` proc macro** (agent-oxide-macros): annotate a struct with
   `#[tool(name = "...", description = "...", args = ArgsType)]`; the struct
   must define an inherent
-  `execute_stream(&self, args: ArgsType) -> Result<ProgressStream, ToolError>`.
+  `execute_stream(&self, args: ArgsType, ctx: &ToolContext) -> Result<ProgressStream, ToolError>`.
   JSON Schema is lazily derived from `ArgsType` via `schemars`.
 - **`AgentHook`** (engine): **12** lifecycle callbacks, all default no-ops.
   Naming convention: `on_<event>` = observe only; `before_<action>` = can

@@ -247,7 +247,7 @@ pub(crate) async fn assemble(
     let workspace = Arc::new(workspace);
 
     // ── Shared intervention response router ───────────────────
-    // Must be created before tools — AskUserQuestionTool needs it.
+    // The driver and all tool contexts must use the same reply router.
     let response_router = Arc::new(ResponseRouter::new());
 
     // ── Pending hints queue ────────────────────────────────────
@@ -328,8 +328,7 @@ pub(crate) async fn assemble(
     // contain subagent tools (recursion is prevented by construction).
 
     // AskUserQuestionTool — lets the LLM ask the user questions.
-    let ask_tool = AskUserQuestionTool::new(response_router.clone(), agent_tx.clone());
-    registry.register(Arc::new(ask_tool));
+    registry.register(Arc::new(AskUserQuestionTool));
 
     // TodoTool — lets the LLM manage a structured task list (plan).
     let todo_tool = TodoTool::new(todo_state.clone());
@@ -341,13 +340,8 @@ pub(crate) async fn assemble(
 
     // ExitPlanModeTool — lets the LLM present the plan for user approval
     // and deactivate plan mode. On approval, archives the plan to .loomis/plan/.
-    let exit_plan_tool = ExitPlanModeTool::new(
-        plan_mode.clone(),
-        plan_file_path.clone(),
-        plan_dir.clone(),
-        response_router.clone(),
-        agent_tx.clone(),
-    );
+    let exit_plan_tool =
+        ExitPlanModeTool::new(plan_mode.clone(), plan_file_path.clone(), plan_dir.clone());
     registry.register(Arc::new(exit_plan_tool));
 
     // SkillTool — lets the LLM load named skill instructions.
@@ -448,13 +442,7 @@ pub(crate) async fn assemble(
     );
 
     // SandboxHook — shell approval, resource tracking, audit logging
-    let approval_hook = SandboxHook::new(
-        shell_filter.clone(),
-        resource_tracker,
-        audit_logger,
-        response_router.clone(),
-    );
-    approval_hook.set_agent_tx(agent_tx.clone());
+    let approval_hook = SandboxHook::new(shell_filter.clone(), resource_tracker, audit_logger);
 
     // MicroCompactHook — clears old tool output content
     let micro_compact = agent_oxide::compact::MicroCompactHook::new(
@@ -501,6 +489,7 @@ pub(crate) async fn assemble(
 
     // ── Engine context (via builder) ─────────────────────────
     let context = EngineContext::from_session(client, session, registry, model)
+        .response_router(response_router.clone())
         .cancellation(sessions.stop.subscribe())
         .hooks(hooks)
         .metrics(run_metrics.clone())

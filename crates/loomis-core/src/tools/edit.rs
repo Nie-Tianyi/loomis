@@ -87,7 +87,11 @@ impl EditTool {
         Self { fs }
     }
 
-    fn execute_stream(&self, args: EditArgs) -> Result<ProgressStream, ToolError> {
+    fn execute_stream(
+        &self,
+        args: EditArgs,
+        _ctx: &agent_oxide::ToolContext,
+    ) -> Result<ProgressStream, ToolError> {
         tracing::debug!(
             path = %args.file_path,
             old_len = args.old_content.len(),
@@ -232,6 +236,7 @@ mod tests {
         let stream = Tool::execute_stream(
             &tool,
             r#"{"file_path": "f.txt", "old_content": "line2", "new_content": "REPLACED"}"#,
+            &agent_oxide::ToolContext::default(),
         )
         .unwrap();
         let output = stream_done(stream).await;
@@ -249,6 +254,7 @@ mod tests {
             Tool::execute_stream(
                 &tool,
                 r#"{"file_path": "f.txt", "old_content": "b\nc\nd", "new_content": "X\nY"}"#,
+                &agent_oxide::ToolContext::default(),
             )
             .unwrap(),
         )
@@ -265,6 +271,7 @@ mod tests {
             Tool::execute_stream(
                 &tool,
                 r#"{"file_path": "f.txt", "old_content": "b\n", "new_content": ""}"#,
+                &agent_oxide::ToolContext::default(),
             )
             .unwrap(),
         )
@@ -282,6 +289,7 @@ mod tests {
             Tool::execute_stream(
                 &tool,
                 r#"{"file_path": "f.txt", "old_content": "b", "new_content": "b\nc"}"#,
+                &agent_oxide::ToolContext::default(),
             )
             .unwrap(),
         )
@@ -297,6 +305,7 @@ mod tests {
         let err = Tool::execute_stream(
             &tool,
             r#"{"file_path": "f.txt", "old_content": "STALE_CONTENT", "new_content": "x"}"#,
+            &agent_oxide::ToolContext::default(),
         )
         .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)), "got: {err:?}");
@@ -312,6 +321,7 @@ mod tests {
         let err = Tool::execute_stream(
             &tool,
             r#"{"file_path": "f.txt", "old_content": "x = 1;", "new_content": "x = 0;"}"#,
+            &agent_oxide::ToolContext::default(),
         )
         .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)), "got: {err:?}");
@@ -321,8 +331,12 @@ mod tests {
     #[tokio::test]
     async fn test_missing_old_content() {
         let (_dir, tool) = setup();
-        let err = Tool::execute_stream(&tool, r#"{"file_path": "f.txt", "new_content": "x"}"#)
-            .unwrap_err();
+        let err = Tool::execute_stream(
+            &tool,
+            r#"{"file_path": "f.txt", "new_content": "x"}"#,
+            &agent_oxide::ToolContext::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
     }
 
@@ -332,6 +346,7 @@ mod tests {
         let err = Tool::execute_stream(
             &tool,
             r#"{"file_path": "nope.txt", "old_content": "x", "new_content": "y"}"#,
+            &agent_oxide::ToolContext::default(),
         )
         .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));

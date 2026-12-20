@@ -54,12 +54,21 @@ Loomis 有工具，它不只是聊天——它真的能干活。
 - [Rust](https://www.rust-lang.org/tools/install) 工具链
 - [DeepSeek API](https://platform.deepseek.com/) 密钥
 
+当前开发版使用了 `agent_oxide` 的 `ToolContext` 接口。请把包含提交 `13976fb` 的框架源码放在 Loomis 的同级目录 `../agent_oxide`。在 Loomis 的 `.cargo/config.toml` 中加入以下配置，已有同名配置时直接复用。
+
+```toml
+[patch.crates-io]
+agent_oxide = { path = "../agent_oxide" }
+```
+
 ### 三步跑起来
 
 ```bash
-# 1. 克隆并进入项目
+# 1. 克隆并进入项目，按上文配置本地框架
 git clone https://github.com/Nie-Tianyi/loomis.git
 cd loomis
+# 配置好 .cargo/config.toml 后，确认依赖指向本地目录
+cargo tree -i agent_oxide
 
 # 2. 把你的 API 密钥写入 .env
 echo 'DEEPSEEK_API=sk-your-key-here' > .env
