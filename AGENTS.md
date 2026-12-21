@@ -38,9 +38,9 @@ shell commands until the active run finishes, and drain approvals, tool work
 and terminal commits before a switch. Never write legacy snapshot files.
 This checkout requires the sibling ToolContext and HookContext APIs.
 The runtime passes its reply router to EngineContext. Approval hooks and tool
-methods receive the same per-call ToolContext. Use ctx.request_intervention
+methods receive the same per-call ToolContext. Use `ctx.request_intervention(...).await` inside the approval hook or progress stream
 so cancellation releases the waiter and replay retains the decision.
-Each async hook takes a final &mut HookContext<'_>. Use ctx.generate(request).await
+Run and model hooks take a final &mut HookContext<'_>. Use ctx.generate(request).await
 for automatic usage tracking. Compaction and profile synthesis reuse the main
 client with the Flash model. Use hook_with_client to override one provider.
 Check the sibling Cargo patch with `cargo tree -i agent_oxide` before testing.
@@ -163,22 +163,19 @@ Key `AgentEvent` variants: `RunStarted`, `Token`/`ReasoningToken`,
 - **`LLMClient`** (provider): native async fn. `DeepSeekClient` is the
   reference impl.
 - **`Tool`** (tools): sync and object-safe. `execute_stream()` returns
-  `ProgressStream` — short tools emit one `Progress::Done`; long-running tools
-  (shell) emit `Progress::InProgress` updates then `Done`. Use
-  `tokio::sync::mpsc` from a spawned thread for async I/O.
+  `ProgressStream`. Emit zero or more `Progress::InProgress` updates followed
+  by one `Progress::Done` or `Progress::Failed`. Await UI replies inside the stream.
 - **`#[tool]` proc macro** (agent-oxide-macros): annotate a struct with
   `#[tool(name = "...", description = "...", args = ArgsType)]`; the struct
   must define an inherent
   `execute_stream(&self, args: ArgsType, ctx: &ToolContext) -> Result<ProgressStream, ToolError>`.
   JSON Schema is lazily derived from `ArgsType` via `schemars`.
-- **`AgentHook`** (engine): **12** lifecycle callbacks, all default no-ops.
-  Naming convention: `on_<event>` = observe only; `before_<action>` = can
-  block by returning `Err`; `after_llm_call` can edit history after a reply.
-  Callbacks: `on_run_start`, `on_run_finish`, `on_step_start`, `before_llm_call`, `after_llm_call`, `on_llm_retry`,
-  `on_llm_end`, `on_llm_error`, `before_tool_call`, `after_tool_call`,
-  `on_tool_failed`, `on_tool_rejected`.
-  The engine awaits `on_run_start`, `before_llm_call`, `after_llm_call` and `on_run_finish` in registration order.
-  Both model callbacks can return a context patch. The other eight callbacks are synchronous. Release lock guards before awaiting I/O.
+- **`AgentHook`** (engine) has 10 callbacks. The engine awaits `on_run_start`,
+  `before_llm_call`, `after_llm_call`, `before_tool_call` and `on_run_finish`.
+  Release lock guards before awaiting I/O. The synchronous notifications are
+  `on_step_start`, `on_llm_retry`, `on_llm_end`, `on_llm_error` and `on_tool_finish`.
+  The profile hook counts each terminal outcome once. A pre-dispatch abort
+  consumes no quota and is tracked separately from rejections and failures.
 
 ### AgentBuilder vs EngineContextBuilder
 
@@ -213,7 +210,7 @@ Key constants in `agent_oxide/src/extensions/compact/`:
 | --- | --- | --- |
 | 1 | `WorkspaceFs` (sandbox) | Path sandbox — canonicalization, file-size caps, extension blocklist, hidden-file protection, binary detection, TOCTOU re-check; read-only roots (`filesystem.read_only_paths`, new configs include the local Cargo registry cache when available) are readable via `read`/`ls`/`glob`/`grep` but never writable |
 | 2 | `ShellFilter` (sandbox) | Command classification — auto-approve prefixes (`git`, `cargo`, …), deny patterns (`rm -rf /`, `sudo`), prompt for rest |
-| 3 | `SandboxHook` (sandbox) | Orchestrator — quotas, user prompts via `InterventionRequired` + `ResponseRouter` rendezvous, audit log to `.loomis/audit.jsonl` |
+| 3 | `SandboxHook` (sandbox) | Orchestrator — quotas, user prompts via `InterventionRequired` + `ResponseRouter` oneshot replies, audit log to `.loomis/audit.jsonl` |
 | 4 | `EnvSanitizer` (sandbox) | Clears dangerous env vars in child processes |
 | 5 | `Watchdog` (sandbox) | Kills process tree on timeout (`taskkill /F /T` on Windows) |
 
@@ -286,7 +283,7 @@ A `[PROFILE]` System message is injected at the tail of the System block by
 
 ### Other patterns
 
-- **`ResponseRouter`**: maps `request_id` → `SyncSender<InterventionResponse>`
+- **`ResponseRouter`**: maps `request_id` → `tokio::sync::oneshot::Sender<InterventionResponse>`
   so multiple components can await user decisions concurrently; the frontend
   routes responses back through `Runtime::respond_intervention`.
 - **`!command`** The TUI checks approval before sending `RuntimeCommand::RunShell`.

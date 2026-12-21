@@ -172,7 +172,7 @@ impl AgentHook for PlanModeHook {
     /// - `write` — blocked unless targeting the plan file
     /// - subagent tools declaring `write`/`edit`/`shell` — their internal
     ///   calls bypass this hook, so they must be vetted by declaration
-    fn before_tool_call(
+    async fn before_tool_call(
         &self,
         _session_id: &str,
         tool_call: &ToolCall,
@@ -354,28 +354,30 @@ mod tests {
 
     // ── Tool blocking tests ────────────────────────────────────────────────
 
-    #[test]
-    fn test_read_tool_allowed_in_plan_mode() {
+    #[tokio::test]
+    async fn test_read_tool_allowed_in_plan_mode() {
         let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         let tc = make_tool_call("read", r#"{"file_path":"src/main.rs"}"#);
         assert!(
             hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .await
                 .is_ok()
         );
     }
 
-    #[test]
-    fn test_write_tool_blocked_for_non_plan_file() {
+    #[tokio::test]
+    async fn test_write_tool_blocked_for_non_plan_file() {
         let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         let tc = make_tool_call("write", &make_write_args("src/main.rs"));
         assert!(
             hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .await
                 .is_err()
         );
     }
 
-    #[test]
-    fn test_write_tool_allowed_for_plan_file() {
+    #[tokio::test]
+    async fn test_write_tool_allowed_for_plan_file() {
         // Use a temp directory so canonicalization works.
         let tmp = std::env::temp_dir().join("loomis-plan-test");
         let _ = std::fs::create_dir_all(&tmp);
@@ -397,6 +399,7 @@ mod tests {
         let tc = make_tool_call("write", &args);
         assert!(
             hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .await
                 .is_ok()
         );
 
@@ -404,8 +407,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    #[test]
-    fn test_edit_blocked_in_plan_mode() {
+    #[tokio::test]
+    async fn test_edit_blocked_in_plan_mode() {
         let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         let tc = make_tool_call(
             "edit",
@@ -413,22 +416,24 @@ mod tests {
         );
         assert!(
             hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .await
                 .is_err()
         );
     }
 
-    #[test]
-    fn test_shell_blocked_in_plan_mode() {
+    #[tokio::test]
+    async fn test_shell_blocked_in_plan_mode() {
         let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         let tc = make_tool_call("shell", r#"{"command":"ls"}"#);
         assert!(
             hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .await
                 .is_err()
         );
     }
 
-    #[test]
-    fn test_all_tools_allowed_when_not_in_plan_mode() {
+    #[tokio::test]
+    async fn test_all_tools_allowed_when_not_in_plan_mode() {
         let hook = make_hook_with_subagents(
             false,
             Path::new("/ws/.loomis/plan.md"),
@@ -456,14 +461,15 @@ mod tests {
             let tc = make_tool_call(name, args);
             assert!(
                 hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                    .await
                     .is_ok(),
                 "tool '{name}' should be allowed when not in plan mode"
             );
         }
     }
 
-    #[test]
-    fn test_subagent_allowed_in_plan_mode() {
+    #[tokio::test]
+    async fn test_subagent_allowed_in_plan_mode() {
         // Read-only tool set ⊆ plan-mode allowlist → allowed.
         let hook = make_hook_with_subagents(
             true,
@@ -477,12 +483,13 @@ mod tests {
         );
         assert!(
             hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .await
                 .is_ok()
         );
     }
 
-    #[test]
-    fn test_subagent_with_shell_blocked_in_plan_mode() {
+    #[tokio::test]
+    async fn test_subagent_with_shell_blocked_in_plan_mode() {
         // Declares `shell` — its internal calls bypass this hook, so the
         // whole subagent must be blocked in plan mode.
         let hook = make_hook_with_subagents(
@@ -494,12 +501,13 @@ mod tests {
         let tc = make_tool_call("sheller", r#"{"description":"x","prompt":"run"}"#);
         assert!(
             hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .await
                 .is_err()
         );
     }
 
-    #[test]
-    fn test_subagent_empty_tools_allowed_in_plan_mode() {
+    #[tokio::test]
+    async fn test_subagent_empty_tools_allowed_in_plan_mode() {
         // Pure-reasoning subagent (no tools) is safe in plan mode.
         let hook = make_hook_with_subagents(
             true,
@@ -510,18 +518,20 @@ mod tests {
         let tc = make_tool_call("thinker", r#"{"description":"x","prompt":"think"}"#);
         assert!(
             hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .await
                 .is_ok()
         );
     }
 
-    #[test]
-    fn test_unknown_subagent_blocked_in_plan_mode() {
+    #[tokio::test]
+    async fn test_unknown_subagent_blocked_in_plan_mode() {
         // A subagent not present in the snapshot falls through to the
         // unknown-tool arm — conservative block.
         let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         let tc = make_tool_call("investigator", r#"{"description":"x","prompt":"y"}"#);
         assert!(
             hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
+                .await
                 .is_err()
         );
     }
@@ -630,8 +640,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_todo_and_ask_user_question_allowed_in_plan_mode() {
+    #[tokio::test]
+    async fn test_todo_and_ask_user_question_allowed_in_plan_mode() {
         let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         assert!(
             hook.before_tool_call(
@@ -639,6 +649,7 @@ mod tests {
                 &make_tool_call("todo", r#"{"todos":[]}"#),
                 &agent_oxide::ToolContext::default()
             )
+            .await
             .is_ok()
         );
         assert!(
@@ -647,12 +658,13 @@ mod tests {
                 &make_tool_call("ask_user_question", r#"{"questions":[]}"#),
                 &agent_oxide::ToolContext::default()
             )
+            .await
             .is_ok()
         );
     }
 
-    #[test]
-    fn test_enter_and_exit_plan_mode_allowed_when_active() {
+    #[tokio::test]
+    async fn test_enter_and_exit_plan_mode_allowed_when_active() {
         let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         assert!(
             hook.before_tool_call(
@@ -660,6 +672,7 @@ mod tests {
                 &make_tool_call("enter_plan_mode", "{}"),
                 &agent_oxide::ToolContext::default()
             )
+            .await
             .is_ok()
         );
         assert!(
@@ -668,12 +681,13 @@ mod tests {
                 &make_tool_call("exit_plan_mode", "{}"),
                 &agent_oxide::ToolContext::default()
             )
+            .await
             .is_ok()
         );
     }
 
-    #[test]
-    fn test_unknown_tool_blocked_in_plan_mode() {
+    #[tokio::test]
+    async fn test_unknown_tool_blocked_in_plan_mode() {
         let hook = make_hook(true, Path::new("/ws/.loomis/plan.md"), Path::new("/ws"));
         assert!(
             hook.before_tool_call(
@@ -681,6 +695,7 @@ mod tests {
                 &make_tool_call("unknown_tool", r#"{}"#),
                 &agent_oxide::ToolContext::default()
             )
+            .await
             .is_err()
         );
     }

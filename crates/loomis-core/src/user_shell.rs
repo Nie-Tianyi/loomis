@@ -1,6 +1,6 @@
 //! Shell command execution for `!command` (user-initiated) invocations.
 //!
-//! Delegates to the library's [`ShellRunner`](agent_oxide::sandbox::ShellRunner)
+//! Delegates to the library's [`ShellRunner`]
 //! (the same execution chain the LLM-facing ShellTool uses): spawn in the
 //! workspace root, sanitised environment, tree-kill watchdog, bounded
 //! output capture.  A fixed 30-second timeout applies — the policy check

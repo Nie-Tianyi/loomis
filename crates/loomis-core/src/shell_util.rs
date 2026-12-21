@@ -1,5 +1,5 @@
 //! Shared output formatting for the two shell paths:
-//! [`tools::shell::ShellTool`](crate::tools::shell::ShellTool) (LLM-facing)
+//! [`crate::tools::ShellTool`] (LLM-facing)
 //! and [`execute_shell_command`](crate::user_shell::execute_shell_command)
 //! (user `!command`).
 //!

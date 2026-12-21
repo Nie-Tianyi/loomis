@@ -136,7 +136,7 @@ pub struct App {
     /// Number of visible rows inside the chat border — set each frame.
     pub visible_chat_height: usize,
     /// Plain text of each wrapped chat line — rebuilt each frame by
-    /// [`super::ui::draw_chat`]. Selection copy slices these strings by
+    /// `ui::draw_chat`. Selection copy slices these strings by
     /// display column, so what lands on the clipboard is exactly what was
     /// highlighted on screen.
     pub rendered_chat_lines: Vec<String>,
@@ -146,7 +146,7 @@ pub struct App {
     pub run_metrics: Arc<RunMetrics>,
 
     // ── Plan mode ──
-    /// Shared plan-mode toggle between TUI and [`PlanModeHook`].
+    /// Shared plan-mode toggle between TUI and `PlanModeHook`.
     pub plan_mode: Arc<PlanModeState>,
 
     // ── Skills ──

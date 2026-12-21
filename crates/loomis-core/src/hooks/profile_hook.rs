@@ -7,8 +7,7 @@
 //!
 //! **Tier 1 — real-time rules** (zero token cost, synchronous):
 //! - Language detection from user input (`on_run_start`)
-//! - Per-tool invocation counters (`before_tool_call`, `after_tool_call`,
-//!   `on_tool_failed`)
+//! - Per-tool terminal outcomes (`on_tool_finish`)
 //! - Session count + timestamp (`on_run_finish`)
 //!
 //! **Tier 2 — LLM synthesis** (cheap flash model, every N sessions):
@@ -28,7 +27,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use agent_oxide::engine::{AgentHook, RunOutcome};
+use agent_oxide::engine::{AgentHook, RunOutcome, ToolOutcome};
 use agent_oxide::memory::SharedMemory;
 use agent_oxide::provider::{CompletionRequest, FinishReason, Message, Role, ToolCall};
 
@@ -135,49 +134,26 @@ impl AgentHook for ProfileHook {
 
     // ── Tool tracking ────────────────────────────────────────────
 
-    /// Count every tool invocation *before* execution.
-    ///
-    /// Always returns `Ok(())` — we never block, only observe.
-    fn before_tool_call(
-        &self,
-        _session_id: &str,
-        tool_call: &ToolCall,
-        _ctx: &agent_oxide::ToolContext,
-    ) -> Result<(), agent_oxide::engine::AgentError> {
-        let mut store = self.store.write().expect("profile store lock poisoned");
-
+    /// Record each completed request once without storing its payload.
+    /// Only hooks that approved a call receive its terminal outcome.
+    fn on_tool_finish(&self, _: &str, tool_call: &ToolCall, outcome: ToolOutcome<'_>) {
+        let Ok(mut store) = self.store.write() else {
+            tracing::error!("Cannot record tool outcome: profile store lock poisoned");
+            return;
+        };
         let stats = store
             .profile
             .tool_stats
             .entry(tool_call.function.name.clone())
             .or_default();
         stats.total_calls += 1;
-
-        Ok(())
-    }
-
-    /// Count successful tool executions.
-    fn after_tool_call(&self, _session_id: &str, tool_call: &ToolCall, _observation: &str) {
-        let mut store = self.store.write().expect("profile store lock poisoned");
-
-        let stats = store
-            .profile
-            .tool_stats
-            .entry(tool_call.function.name.clone())
-            .or_default();
-        stats.successes += 1;
-    }
-
-    /// Count failed tool executions.
-    fn on_tool_failed(&self, _session_id: &str, tool_call: &ToolCall, _error: &str) {
-        let mut store = self.store.write().expect("profile store lock poisoned");
-
-        let stats = store
-            .profile
-            .tool_stats
-            .entry(tool_call.function.name.clone())
-            .or_default();
-        stats.failures += 1;
+        match outcome {
+            ToolOutcome::Success(_) => stats.successes += 1,
+            ToolOutcome::Failed(_) => stats.failures += 1,
+            ToolOutcome::Aborted(_) => stats.aborted += 1,
+            // Keep the existing derived rejection counter for older profiles.
+            ToolOutcome::Rejected(_) => {}
+        }
     }
 
     // ── System message injection ─────────────────────────────────
@@ -550,19 +526,13 @@ mod tests {
         let tc = dummy_tool_call("read");
 
         // Simulate: call -> success, call -> failure, call -> success.
-        hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
-            .unwrap();
-        hook.after_tool_call("test", &tc, "output");
+        hook.on_tool_finish("test", &tc, ToolOutcome::Success("output"));
         // total=1, success=1, fail=0
 
-        hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
-            .unwrap();
-        hook.on_tool_failed("test", &tc, "permission denied");
+        hook.on_tool_finish("test", &tc, ToolOutcome::Failed("permission denied"));
         // total=2, success=1, fail=1
 
-        hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
-            .unwrap();
-        hook.after_tool_call("test", &tc, "output");
+        hook.on_tool_finish("test", &tc, ToolOutcome::Success("output"));
         // total=3, success=2, fail=1
 
         let store = hook.store.read().unwrap();
@@ -581,17 +551,11 @@ mod tests {
         let read_tc = dummy_tool_call("read");
         let edit_tc = dummy_tool_call("edit");
 
-        hook.before_tool_call("test", &read_tc, &agent_oxide::ToolContext::default())
-            .unwrap();
-        hook.after_tool_call("test", &read_tc, "");
+        hook.on_tool_finish("test", &read_tc, ToolOutcome::Success(""));
 
-        hook.before_tool_call("test", &edit_tc, &agent_oxide::ToolContext::default())
-            .unwrap();
-        hook.after_tool_call("test", &edit_tc, "");
+        hook.on_tool_finish("test", &edit_tc, ToolOutcome::Success(""));
 
-        hook.before_tool_call("test", &edit_tc, &agent_oxide::ToolContext::default())
-            .unwrap();
-        hook.on_tool_failed("test", &edit_tc, "");
+        hook.on_tool_finish("test", &edit_tc, ToolOutcome::Failed(""));
 
         let store = hook.store.read().unwrap();
         assert_eq!(store.profile.tool_stats.get("read").unwrap().total_calls, 1);
@@ -599,18 +563,18 @@ mod tests {
     }
 
     #[test]
-    fn test_rejected_computed_from_diff() {
+    fn aborted_and_rejected_requests_have_separate_counts() {
         let tmp = tempfile::tempdir().unwrap();
         let hook = make_hook(&tmp);
 
         let tc = dummy_tool_call("shell");
-        // call but never succeed or fail (e.g. rejected by SandboxHook)
-        hook.before_tool_call("test", &tc, &agent_oxide::ToolContext::default())
-            .unwrap();
+        hook.on_tool_finish("test", &tc, ToolOutcome::Rejected("policy"));
+        hook.on_tool_finish("test", &tc, ToolOutcome::Aborted("cancelled"));
 
         let store = hook.store.read().unwrap();
         let stats = store.profile.tool_stats.get("shell").unwrap();
-        assert_eq!(stats.total_calls, 1);
+        assert_eq!(stats.total_calls, 2);
+        assert_eq!(stats.aborted, 1);
         assert_eq!(stats.successes, 0);
         assert_eq!(stats.failures, 0);
         assert_eq!(stats.rejected(), 1);

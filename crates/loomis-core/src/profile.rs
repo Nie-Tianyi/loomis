@@ -79,25 +79,28 @@ impl Verbosity {
 
 /// Per-tool invocation counters aggregated across all sessions.
 ///
-/// `rejected` calls are **not** tracked directly because the
-/// `AgentHook` trait has no `on_tool_rejected` callback.  Instead,
-/// they are computed from `total_calls - (successes + failures)`.
+/// Legacy profiles have no aborted counter. Preserve their derived rejection
+/// count and keep future pre-dispatch aborts separate.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
 pub struct ToolStats {
-    /// Every `before_tool_call` for this tool.
+    /// Terminal notifications received for this tool.
     pub total_calls: u64,
-    /// Successful executions (`after_tool_call`).
+    /// Successful executions.
     pub successes: u64,
-    /// Failed executions (`on_tool_failed`).
+    /// Failed executions, including tool panics.
     pub failures: u64,
+    /// Approved requests that never entered the tool.
+    #[serde(default)]
+    pub aborted: u64,
 }
 
 impl ToolStats {
-    /// Calls that were neither successful nor failed — blocked, rejected,
-    /// or swallowed by another hook before execution.
+    /// Requests rejected by a later approval hook, including legacy counts.
     pub fn rejected(&self) -> u64 {
         self.total_calls
-            .saturating_sub(self.successes + self.failures)
+            .saturating_sub(self.successes)
+            .saturating_sub(self.failures)
+            .saturating_sub(self.aborted)
     }
 }
 
@@ -226,7 +229,7 @@ impl ProfileStore {
     /// Persist the current profile as pretty-printed JSON.
     ///
     /// Creates `.loomis/` if it doesn't exist.  Called from
-    /// [`ProfileHook::on_run_finish`] after every agent run.
+    /// [`AgentHook::on_run_finish`](agent_oxide::AgentHook::on_run_finish) after every agent run.
     pub fn save(&self) {
         let path = profile_path(&self.workspace_root);
         if let Some(parent) = path.parent() {
@@ -365,12 +368,22 @@ mod tests {
         assert_eq!(s.failures, 0);
     }
 
+    /// Loading a pre-migration profile must preserve its inferred rejections.
+    #[test]
+    fn legacy_tool_stats_default_to_zero_aborts() -> serde_json::Result<()> {
+        let stats: ToolStats =
+            serde_json::from_str(r#"{"total_calls":4,"successes":2,"failures":1}"#)?;
+        assert_eq!((stats.aborted, stats.rejected()), (0, 1));
+        Ok(())
+    }
+
     #[test]
     fn test_tool_stats_rejected_computed() {
         let s = ToolStats {
             total_calls: 10,
             successes: 7,
             failures: 1,
+            aborted: 0,
         };
         // 10 - (7 + 1) = 2 rejected
         assert_eq!(s.rejected(), 2);
@@ -382,6 +395,7 @@ mod tests {
             total_calls: 5,
             successes: 10, // more successes than total (shouldn't happen)
             failures: 0,
+            aborted: 0,
         };
         assert_eq!(s.rejected(), 0, "rejected should saturate at 0");
     }
@@ -392,6 +406,7 @@ mod tests {
             total_calls: 3,
             successes: 3,
             failures: 0,
+            aborted: 0,
         };
         assert_eq!(s.rejected(), 0);
     }
@@ -432,6 +447,7 @@ mod tests {
                 total_calls: 5,
                 successes: 4,
                 failures: 1,
+                aborted: 0,
             },
         );
         store.save();

@@ -1,5 +1,5 @@
 //! JSONL session driver. Commands are ordered on the driver channel, while
-//! blocking approvals run outside the Tokio worker pool. The engine alone
+//! approvals await replies without occupying a worker. The engine alone
 //! publishes normal terminal events. Session replies never impersonate a run.
 
 use super::*;
@@ -310,15 +310,14 @@ pub(super) async fn drive(
                 RuntimeCommand::RunAgent(input) => {
                     let running = agent.clone();
                     let events = inner.agent_tx.clone();
-                    // Synchronous hooks may wait for an approval. Keep the command loop runnable.
-                    let runtime = tokio::runtime::Handle::current();
-                    current = Some(tokio::task::spawn_blocking(move || {
-                        let outcome = runtime.block_on(
-                            std::panic::AssertUnwindSafe(
-                                running.run_with_events(&input, events.clone()),
-                            )
-                            .catch_unwind(),
-                        );
+                    // Tool startup runs on the blocking pool. Approval waits
+                    // yield to the driver so it can route replies and cancellation.
+                    current = Some(tokio::spawn(async move {
+                        let outcome = std::panic::AssertUnwindSafe(
+                            running.run_with_events(&input, events.clone()),
+                        )
+                        .catch_unwind()
+                        .await;
                         if outcome.is_err() {
                             let _ = events.send(AgentEvent::RunFailed {
                                 error: "Run interrupted by a panic. Reopen the session.".into(),

@@ -155,6 +155,7 @@ pub(crate) struct ExitPlanModeArgs {}
          - The user has not asked to see your plan and you're still researching",
     args = ExitPlanModeArgs
 )]
+#[derive(Clone)]
 pub struct ExitPlanModeTool {
     /// Shared plan-mode toggle between tool, hook, and frontend.
     plan_mode: Arc<PlanModeState>,
@@ -174,6 +175,8 @@ impl ExitPlanModeTool {
         }
     }
 
+    /// Check plan mode and snapshot the displayed plan on the tool startup
+    /// thread. Approval and archiving finish inside the returned stream.
     fn execute_stream(
         &self,
         _args: ExitPlanModeArgs,
@@ -187,18 +190,31 @@ impl ExitPlanModeTool {
             ));
         }
 
-        // Read the plan file content (cloned so we can use it after the display copy).
-        let plan_content = std::fs::read_to_string(&self.plan_file_path)
-            .unwrap_or_else(|e| format!("(Could not read plan file: {e})"));
-        let plan_content_for_archive = plan_content.clone();
+        // Never ask for approval of a placeholder or archive an I/O error.
+        let content = std::fs::read_to_string(&self.plan_file_path).map_err(|error| {
+            ToolError::Execution(format!(
+                "Cannot read plan {}: {error}",
+                self.plan_file_path.display()
+            ))
+        })?;
+        Ok(super::intervention_stream(
+            self.clone().review(content, ctx.clone()),
+        ))
+    }
 
-        let is_empty = plan_content.trim().is_empty();
+    /// Await approval of the snapshot. Cancellation or loss of the UI leaves
+    /// plan mode active. An explicit approval exits even if archiving fails.
+    async fn review(
+        self,
+        content: String,
+        ctx: agent_oxide::ToolContext,
+    ) -> Result<String, ToolError> {
+        let is_empty = content.trim().is_empty();
         let display_content = if is_empty {
-            "(Plan file is empty — no plan was written.)".to_string()
+            "(Plan file is empty — no plan was written.)"
         } else {
-            plan_content
+            &content
         };
-
         let description = format!(
             "The agent has completed its plan and requests approval to proceed.\n\n\
              ─── Plan File: {} ───\n\n\
@@ -206,17 +222,18 @@ impl ExitPlanModeTool {
              ─── End of Plan ───",
             self.plan_file_path.display()
         );
-
-        let response = ctx.request_intervention(
-            "Approve Plan?".into(),
-            description,
-            vec![
-                "Approve".into(),
-                agent_oxide::InterventionOption::TextInput("Suggest changes…".into()),
-                "Cancel".into(),
-            ],
-            Duration::from_secs(300),
-        );
+        let response = ctx
+            .request_intervention(
+                "Approve Plan?".into(),
+                description,
+                vec![
+                    "Approve".into(),
+                    agent_oxide::InterventionOption::TextInput("Suggest changes…".into()),
+                    "Cancel".into(),
+                ],
+                Duration::from_secs(300),
+            )
+            .await;
 
         let response = match response {
             Ok(resp) => resp,
@@ -257,7 +274,15 @@ impl ExitPlanModeTool {
                 let archive_result = if is_empty {
                     None
                 } else {
-                    match archive_plan(&plan_content_for_archive, &self.plan_dir) {
+                    // Keep filesystem work off the async UI and command loop.
+                    let directory = self.plan_dir;
+                    let archived =
+                        tokio::task::spawn_blocking(move || archive_plan(&content, &directory))
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(std::io::Error::other("plan archive worker interrupted"))
+                            });
+                    match archived {
                         Ok(archived_path) => Some(archived_path),
                         Err(e) => {
                             // If archiving fails, still deactivate — don't
@@ -292,7 +317,7 @@ impl ExitPlanModeTool {
                      (Note: the plan file was empty — nothing to archive.)"
                         .into()
                 };
-                Ok(ProgressStream::done(msg))
+                Ok(msg)
             }
             // "Suggest changes…" (index 1) — stay in plan mode, pass
             // feedback back to the LLM so it can revise the plan.
@@ -301,7 +326,7 @@ impl ExitPlanModeTool {
                 let feedback = response
                     .custom_text
                     .unwrap_or_else(|| "(No specific feedback provided.)".into());
-                Ok(ProgressStream::done(format!(
+                Ok(format!(
                     "The user reviewed your plan and provided suggestions. \
                      You are still in plan mode.\n\n\
                      ─── User Feedback ───\n\n\
@@ -312,7 +337,7 @@ impl ExitPlanModeTool {
                      3. Use read/grep/glob as needed to research anything new.\n\
                      4. When the plan is updated, call exit_plan_mode again to present it.",
                     plan_path = self.plan_file_path.display()
-                )))
+                ))
             }
             // "Cancel" (index 2) — stay in plan mode.
             Some(2) => {

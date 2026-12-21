@@ -2,7 +2,7 @@
 //!
 //! The [`Runtime`] owns the agent, its shared state, and the background
 //! driver task. Frontends send [`RuntimeCommand`]s, consume the
-//! [`AgentEvent`](crate::AgentEvent) stream, and call the sync façade
+//! [`AgentEvent`] stream, and call the sync façade
 //! methods for quick queries. Session operations complete via [`SessionNotice`].
 //!
 //! ## Channel topology
@@ -15,7 +15,7 @@
 //! ```
 //!
 //! The driver drains in-flight work before handing off session ownership.
-//! Synchronous approvals and shell commands use the blocking pool.
+//! Approvals await routed replies. Shell commands run on the blocking pool.
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;

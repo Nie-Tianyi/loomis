@@ -5,9 +5,9 @@
 //!
 //! ## Safety
 //!
-//! Commands are validated through [`ShellFilter`](agent_oxide::sandbox::shell_filter::ShellFilter)
+//! Commands are validated through [`ShellFilter`]
 //! before execution.  The execution itself delegates to the library's
-//! [`ShellRunner`](agent_oxide::sandbox::ShellRunner): env sanitisation
+//! [`ShellRunner`]: env sanitisation
 //! (secrets and dangerous variables like `LD_PRELOAD` never reach child
 //! processes), a watchdog that kills the **entire process tree** on
 //! timeout, and output capture bounded **at read time** — a runaway
@@ -17,7 +17,7 @@
 //! ## User confirmation
 //!
 //! The [`SandboxHook`](crate::hooks::SandboxHook) intercepts shell tool
-//! calls before they reach `execute()`.  Commands matching an auto-approve
+//! calls before they reach `execute_stream()`.  Commands matching an auto-approve
 //! prefix run immediately; commands matching a deny-pattern are blocked;
 //! everything else prompts the user.
 
@@ -135,7 +135,6 @@ impl ShellTool {
         })?;
 
         // ── Build result ─────────────────────────────────────────
-        let output = format_output(&result, "\n\n[stderr]\n");
         let stderr_clean = result.stderr.trim_end();
         let exit_code = result.exit_code;
 
@@ -156,7 +155,18 @@ impl ShellTool {
             }
         }
 
-        Ok(ProgressStream::done(output))
+        Ok(shell_observation(&result))
+    }
+}
+
+/// Preserve partial output on interruption. Ordinary exit codes remain
+/// observations so the model can interpret commands such as grep.
+fn shell_observation(result: &agent_oxide::sandbox::shell_runner::ShellOutput) -> ProgressStream {
+    let output = format_output(result, "\n\n[stderr]\n");
+    if result.timed_out || result.exit_code.is_none() {
+        ProgressStream::failed(output)
+    } else {
+        ProgressStream::done(output)
     }
 }
 
@@ -166,6 +176,23 @@ impl ShellTool {
 mod tests {
     use super::*;
     use agent_oxide::tools::Tool;
+
+    /// Watchdog termination may still yield a numeric exit code on Windows.
+    #[tokio::test]
+    async fn interrupted_process_fails_with_partial_output() {
+        use futures_util::StreamExt;
+        for (exit_code, timed_out) in [(Some(1), true), (None, false)] {
+            let output = agent_oxide::sandbox::shell_runner::ShellOutput {
+                stdout: "partial".into(),
+                stderr: String::new(),
+                exit_code,
+                timed_out,
+                truncated: false,
+            };
+            assert!(matches!(shell_observation(&output).next().await,
+                Some(agent_oxide::Progress::Failed(text)) if text.contains("partial")));
+        }
+    }
 
     fn make_tool() -> ShellTool {
         ShellTool::new(std::env::current_dir().unwrap(), &SandboxConfig::default())

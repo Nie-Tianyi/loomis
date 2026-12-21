@@ -124,7 +124,7 @@ pub enum ToolCallState {
 /// Tracks mouse-based text selection in the chat area.
 ///
 /// Start and end are `(line, column)` positions: line indices into the
-/// wrapped `all_lines` vec produced by [`super::ui::wrap_to_width`], and
+/// wrapped `all_lines` vec produced by `ui::wrap_to_width`, and
 /// **display columns** within those lines (CJK characters count as two
 /// columns, matching what the user sees on screen). When `dragging` is
 /// `true`, the user is still holding the mouse button and the selection

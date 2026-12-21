@@ -1,6 +1,6 @@
 //! # Welcome — startup banner (ASCII logo + mascot)
 //!
-//! Pure presentation module backing [`ChatMessage::Welcome`]. The banner is
+//! Pure presentation module backing [`super::messages::ChatMessage::Welcome`]. The banner is
 //! the first message seeded into the chat history by [`super::app::App::new`]
 //! and stays in the scrollback like Claude Code's startup banner — no
 //! full-screen splash, no animation, the user can type immediately.
@@ -54,7 +54,7 @@ const TIPS: &str = "/help commands · /plan plan mode · !cmd shell";
 
 // ── Rendering ─────────────────────────────────────────────────────────────────
 
-/// Builds the styled banner lines for [`ChatMessage::Welcome`].
+/// Builds the styled banner lines for [`super::messages::ChatMessage::Welcome`].
 ///
 /// Layout: logo (6 or 3 lines) + blank + mascot block with the info column
 /// (3 lines) + blank + tips = 12 lines full / 9 lines compact.
@@ -124,7 +124,7 @@ pub fn render(model: &str, workspace: &str, area_width: u16) -> Vec<Line<'static
 }
 
 /// Number of visual lines the banner occupies at the given chat width.
-/// Mirrors [`render`]'s layout so [`super::ui::estimate_lines`] stays in sync.
+/// Mirrors [`render`]'s layout so `ui::estimate_lines` stays in sync.
 pub fn line_count(area_width: u16) -> usize {
     let logo_lines = if area_width >= COMPACT_THRESHOLD {
         LOGO_FULL.len()

@@ -183,6 +183,7 @@ mod tests {
         while let Some(progress) = stream.next().await {
             match progress {
                 Progress::InProgress(msg) => in_progress.push(msg),
+                Progress::Failed(_) => panic!("expected successful file operation"),
                 Progress::Done(output) => {
                     assert!(
                         !in_progress.is_empty(),

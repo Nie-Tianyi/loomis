@@ -203,7 +203,7 @@ pub(crate) fn init_prompt(extra: Option<&str>) -> String {
 
 /// Assemble a fully-wired agent with all channels, tools, and hooks.
 ///
-/// Crate-internal — frontends obtain the result via [`Runtime::build`]
+/// Crate-internal — frontends obtain the result via [`crate::Runtime::build`]
 /// (crate::runtime::Runtime::build).
 ///
 /// # Assembly order

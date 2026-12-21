@@ -116,19 +116,30 @@ fn question_options(
 pub struct AskUserQuestionTool;
 
 impl AskUserQuestionTool {
-    /// Core logic — blocks the agent task until the user responds.
+    /// Create a lazy stream so the engine can await the UI without holding a thread.
     fn execute_stream(
         &self,
         args: AskUserQuestionArgs,
         ctx: &agent_oxide::ToolContext,
     ) -> Result<ProgressStream, ToolError> {
+        Ok(super::intervention_stream(Self::ask(args, ctx.clone())))
+    }
+
+    /// Await one reply and return the label or text. Dismissal, timeout and
+    /// disconnection fail only this call and let the model decide how to proceed.
+    async fn ask(
+        args: AskUserQuestionArgs,
+        ctx: agent_oxide::ToolContext,
+    ) -> Result<String, ToolError> {
         let options = question_options(args.options, args.text_input_label);
-        let response = ctx.request_intervention(
-            args.question,
-            args.description.unwrap_or_default(),
-            options.clone(),
-            Duration::from_secs(300),
-        );
+        let response = ctx
+            .request_intervention(
+                args.question,
+                args.description.unwrap_or_default(),
+                options.clone(),
+                Duration::from_secs(300),
+            )
+            .await;
 
         let response = match response {
             Ok(resp) => resp,
@@ -151,7 +162,7 @@ impl AskUserQuestionTool {
             (None, _) => Err(ToolError::Execution("User cancelled the question".into())),
             (Some(_), Some(custom)) => {
                 // User selected a text-input option and typed custom text.
-                Ok(ProgressStream::done(custom))
+                Ok(custom)
             }
             (Some(idx), None) => {
                 // User selected a specific option.
@@ -159,7 +170,7 @@ impl AskUserQuestionTool {
                     .get(idx)
                     .map(|option| option.label().to_owned())
                     .unwrap_or_else(|| format!("Option {idx}"));
-                Ok(ProgressStream::done(label))
+                Ok(label)
             }
         }
     }

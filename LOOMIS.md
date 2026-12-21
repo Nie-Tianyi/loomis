@@ -21,9 +21,9 @@ shell commands until the active run finishes, and drain approvals, tool work
 and terminal commits before a switch. Never write legacy snapshot files.
 This checkout requires the sibling ToolContext and HookContext APIs.
 The runtime passes its reply router to EngineContext. Approval hooks and tool
-methods receive the same per-call ToolContext. Use ctx.request_intervention
+methods receive the same per-call ToolContext. Use `ctx.request_intervention(...).await` inside the approval hook or progress stream
 so cancellation releases the waiter and replay retains the decision.
-Each async hook takes a final &mut HookContext<'_>. Use ctx.generate(request).await
+Run and model hooks take a final &mut HookContext<'_>. Use ctx.generate(request).await
 for automatic usage tracking. Compaction and profile synthesis reuse the main
 client with the Flash model. Use hook_with_client to override one provider.
 Check the sibling Cargo patch with `cargo tree -i agent_oxide` before testing.
@@ -131,10 +131,9 @@ Abstraction over LLM providers. Uses Rust 2024 native async fn (NOT
 `#[async_trait]`). `DeepSeekClient` is the reference implementation.
 
 ### `Tool` trait
-Sync and object-safe. `execute_stream()` returns `ProgressStream` — short
-tools emit a single `Progress::Done`, long-running tools (shell) emit
-`Progress::InProgress` updates then `Progress::Done`. Use
-`tokio::sync::mpsc` from a spawned thread for async I/O.
+The synchronous entry returns a `ProgressStream`. Await UI replies inside
+the stream. Send zero or more `Progress::InProgress` updates followed by one
+`Progress::Done` or `Progress::Failed`.
 
 ### `#[tool]` proc macro
 Annotate a struct with `#[tool(name = "...", description = "...", args = ArgsType)]`.
@@ -142,7 +141,7 @@ Generates `Tool` trait impl — the struct must define an inherent
 `execute_stream(&self, args: ArgsType, ctx: &ToolContext) -> Result<ProgressStream, ToolError>`.
 JSON Schema is lazily generated from `ArgsType` via `schemars`.
 
-### `AgentHook` trait — 12 lifecycle callbacks
+### `AgentHook` trait — 10 lifecycle callbacks
 All have default no-ops. Naming convention:
 
 | Prefix | Meaning |
@@ -160,13 +159,13 @@ Callbacks (all receive `session_id: &str`):
 - `on_llm_retry(&str, attempt: usize)`
 - `on_llm_end(&str, response: &Message)`
 - `on_llm_error(&str, error: &ProviderError, attempt: usize, will_retry: bool)`
-- `before_tool_call(&str, tool_call: &ToolCall, ctx: &ToolContext) -> Result<(), AgentError>`
-- `after_tool_call(&str, tool_call: &ToolCall, observation: &str)`
-- `on_tool_failed(&str, tool_call: &ToolCall, error: &str)`
-- `on_tool_rejected(&str, tool_call: &ToolCall, error: &str)`
+- `async fn before_tool_call(&self, session_id: &str, tool_call: &ToolCall, ctx: &ToolContext) -> Result<(), AgentError>`
+- `on_tool_finish(&str, tool_call: &ToolCall, outcome: ToolOutcome<'_>)`
 
-The engine awaits `on_run_start`, `before_llm_call`, `after_llm_call` and `on_run_finish` in registration order.
-Both model callbacks can return a context patch. The other eight callbacks are synchronous. Release lock guards before awaiting I/O. The agent loop runs in a dedicated tokio task (the
+The engine awaits `on_run_start`, `before_llm_call`, `after_llm_call`, `before_tool_call`
+and `on_run_finish`. Release lock guards before awaiting I/O. Profile statistics
+distinguish success, failure, rejection and pre-dispatch aborts. Legacy profiles
+default to zero aborts. The agent loop runs in a dedicated tokio task (the
 `loomis_core` driver), separate from the TUI thread.
 
 ### `AgentEvent` stream
@@ -215,7 +214,7 @@ user `!command` invocations.
 | --- | --- | --- |
 | 1 | `WorkspaceFs` | Path sandbox — canonicalization, file-size caps, extension blocklist, hidden-file protection, binary detection, TOCTOU re-check; read-only roots (`filesystem.read_only_paths`, new configs include the local Cargo registry cache when available) are readable via `read`/`ls`/`glob`/`grep` but never writable |
 | 2 | `ShellFilter` | Command classification — auto-approve (prefixes: `git`, `cargo`, `npm`, `node`, `python`, etc.), deny (patterns: `rm -rf /`, `sudo`), prompt user for rest |
-| 3 | `SandboxHook` | Orchestrator — checks quotas, classifies commands, prompts user via `InterventionRequired`, logs to `AuditLogger`. Uses `ResponseRouter` + rendezvous channel for blocking approval |
+| 3 | `SandboxHook` | Orchestrator — checks quotas, classifies commands, prompts user via `InterventionRequired`, logs to `AuditLogger`. Uses `ResponseRouter` for async approval |
 | 4 | `EnvSanitizer` | Clears dangerous env vars before spawning child processes |
 | 5 | Watchdog | Kills process tree on timeout (`taskkill /F /T` on Windows) |
 
@@ -345,6 +344,6 @@ command, status and output as user data before the next prompt. Pending
 output is discarded on clear, session change or exit.
 
 ### `ResponseRouter`
-Maps `request_id` → `SyncSender<InterventionResponse>`. Multiple components
+Maps `request_id` → `tokio::sync::oneshot::Sender<InterventionResponse>`. Multiple components
 can need user intervention simultaneously — each registers its own channel.
 The frontend routes responses back through `Runtime::respond_intervention`.
