@@ -14,7 +14,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 > `c:/Users/Administrator/RustroverProjects/agent_oxide` (open source, GitHub).
 > This repo is the Loomis application only, in two layers: **`loomis-core`**
 > (UI-agnostic agent core) and **`bins/loomis`** (the TUI, a pure binary).
-> `crates/loomis-core/Cargo.toml` depends on `agent_oxide = "0.9.0"` from
+> `crates/loomis-core/Cargo.toml` depends on `agent_oxide = "0.10.0"` from
 > crates.io; `bins/loomis` depends only on `loomis-core` — never on
 > agent_oxide directly. Framework changes happen in the agent_oxide repo,
 > then get published and the version bumped here; `AGENT_OXIDE.md` there is
@@ -65,7 +65,7 @@ Environment (loaded via `dotenvy` from `.env`, see `.env.example`):
   façade — `RuntimeCommand`s into a driver task, `AgentEvent`s out, and
   sync façade methods (`save_thread`, `load_skill`, `approve_plan`, …).
   The framework is the **`agent_oxide`** crate from crates.io (single
-  umbrella crate — `agent_oxide = "0.9.0"` in `crates/loomis-core/Cargo.toml`);
+  umbrella crate — `agent_oxide = "0.10.0"` in `crates/loomis-core/Cargo.toml`);
   its source lives in the sibling repo at `../agent_oxide/` — see
   `AGENT_OXIDE.md` there for library architecture (ReAct loop, hooks,
   sandbox, compaction, persistence, skills, agent-kit).
@@ -83,7 +83,7 @@ use `#[agent_oxide::async_trait]` when overriding async methods.
 loomis/                        # this repo — the application
 ├── Cargo.toml                 # [workspace] — members = ["crates/*", "bins/*"]
 ├── crates/loomis-core/        # Agent core — UI-agnostic, depends on agent_oxide
-│   ├── Cargo.toml             # agent_oxide = "0.9.0" (crates.io) + tokio/serde/schemars/…
+│   ├── Cargo.toml             # agent_oxide = "0.10.0" (crates.io) + tokio/serde/schemars/…
 │   ├── prompts/               # system.md, plan_mode.md, init.md (include_str!-ed)
 │   ├── skills/                # skill-generator.md (seeded on first run)
 │   ├── subagents/             # investigator.md (seeded on first run)
@@ -113,7 +113,7 @@ agent_oxide/                   # sibling repo — the framework (open source)
 ```
 
 Dependency direction: `bins/loomis` → `loomis-core` → `agent_oxide` (from
-crates.io, `agent_oxide = "0.9.0"` in `crates/loomis-core/Cargo.toml`).
+crates.io, `agent_oxide = "0.10.0"` in `crates/loomis-core/Cargo.toml`).
 Nothing in `agent_oxide` depends on this repo. To change framework code,
 work in the agent_oxide repo, publish, and bump the version here. To change
 agent behavior (tools/hooks/assembly), work in `crates/loomis-core`.

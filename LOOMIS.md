@@ -65,7 +65,7 @@ with `members = ["crates/*", "bins/*"]`, two layers:
   façade — `RuntimeCommand`s into a driver task, `AgentEvent`s out, and sync
   façade methods (`classify_shell`, `approve_plan`, …). The
   framework is the **`agent_oxide`** crate from crates.io — a single
-  umbrella crate (`agent_oxide = "0.9.0"` in `crates/loomis-core/Cargo.toml`)
+  umbrella crate (`agent_oxide = "0.10.0"` in `crates/loomis-core/Cargo.toml`)
   whose source lives in the sibling `agent_oxide/` repo.
 - **`bins/loomis`** — the TUI, a pure binary. Depends only on `loomis-core`;
   its agent_oxide dependency was deleted so the compiler enforces that the
@@ -81,7 +81,7 @@ use `#[agent_oxide::async_trait]` when overriding async methods.
 loomis/                        # this repo — the application
 ├── Cargo.toml                 # [workspace] — members = ["crates/*", "bins/*"]
 ├── crates/loomis-core/        # Agent core — UI-agnostic, depends on agent_oxide
-│   ├── Cargo.toml             # agent_oxide = "0.9.0" (crates.io) + tokio/serde/schemars/…
+│   ├── Cargo.toml             # agent_oxide = "0.10.0" (crates.io) + tokio/serde/schemars/…
 │   ├── prompts/               # system.md, plan_mode.md, init.md (include_str!-ed)
 │   ├── skills/                # skill-generator.md (seeded on first run)
 │   ├── subagents/             # investigator.md (seeded on first run)
@@ -114,7 +114,7 @@ agent_oxide/                   # sibling repo — the framework (open source)
 ### Dependency graph
 
 ```text
-bins/loomis ──────→ loomis-core ──────→ agent_oxide = "0.9.0" (crates.io)
+bins/loomis ──────→ loomis-core ──────→ agent_oxide = "0.10.0" (crates.io)
                                        (single umbrella crate)
                                            ↑
 agent_oxide/                        (framework internals — see AGENT_OXIDE.md
