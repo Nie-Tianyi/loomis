@@ -1,7 +1,10 @@
 //! Agent assembly — wires all components together.
 
+mod defaults;
+
+use defaults::{seed_default_skills, seed_default_subagents};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use agent_oxide::deepseek::DeepSeekClient;
@@ -72,119 +75,6 @@ pub(crate) struct AgentKit {
     /// capture) — used by the driver for user `!command` runs. Policy-free;
     /// the driver classifies via [`shell_filter`](Self::shell_filter) first.
     pub shell_runner: agent_oxide::sandbox::ShellRunner,
-}
-
-/// Seed default skills into `.loomis/skills/` if no `.md` files exist there.
-///
-/// Idempotent: if the directory already contains any `.md` files (user-created
-/// or previously seeded), this function is a no-op. Missing directories are
-/// created on demand.
-///
-/// Embedded content comes from `include_str!()` at compile time, so the binary
-/// is self-contained — no runtime file reads.
-fn seed_default_skills(workspace_root: &Path) {
-    let skills_dir = workspace_root.join(".loomis").join("skills");
-
-    // Check if any .md files already exist. If so, the user has intentionally
-    // authored (or previously seeded) skills — don't touch anything.
-    if skills_dir.exists() {
-        let has_md = std::fs::read_dir(&skills_dir)
-            .map(|rd| {
-                rd.flatten()
-                    .any(|e| e.path().extension().is_some_and(|ext| ext == "md"))
-            })
-            .unwrap_or(false);
-        if has_md {
-            tracing::debug!(
-                dir = %skills_dir.display(),
-                "Skills already exist, skipping seed",
-            );
-            return;
-        }
-    }
-
-    // Create the directory (idempotent).
-    if let Err(e) = std::fs::create_dir_all(&skills_dir) {
-        tracing::error!(
-            dir = %skills_dir.display(),
-            error = %e,
-            "Failed to create skills directory",
-        );
-        return;
-    }
-
-    // Write the embedded default skill.
-    let seed_path = skills_dir.join("skill-generator.md");
-    let content = include_str!("../skills/skill-generator.md");
-
-    match std::fs::write(&seed_path, content) {
-        Ok(()) => tracing::info!(
-            path = %seed_path.display(),
-            "Seeded default skill-generator skill",
-        ),
-        Err(e) => tracing::error!(
-            path = %seed_path.display(),
-            error = %e,
-            "Failed to seed default skill",
-        ),
-    }
-}
-
-/// Seed the default subagent definition into `.loomis/subagents/` if no
-/// `.md` files exist there.
-///
-/// Idempotent, same policy as [`seed_default_skills`]: if the directory
-/// already contains any `.md` files (user-created or previously seeded),
-/// this function is a no-op. Subagent tools are fully driven by
-/// `subagents/*.md` definitions (one tool per definition, named after its
-/// `name` field) — this seed guarantees the default read-only
-/// `investigator` is present on first run.
-fn seed_default_subagents(workspace_root: &Path) {
-    let subagents_dir = workspace_root.join(".loomis").join("subagents");
-
-    // Check if any .md files already exist. If so, the user has intentionally
-    // authored (or previously seeded) definitions — don't touch anything.
-    if subagents_dir.exists() {
-        let has_md = std::fs::read_dir(&subagents_dir)
-            .map(|rd| {
-                rd.flatten()
-                    .any(|e| e.path().extension().is_some_and(|ext| ext == "md"))
-            })
-            .unwrap_or(false);
-        if has_md {
-            tracing::debug!(
-                dir = %subagents_dir.display(),
-                "Subagent definitions already exist, skipping seed",
-            );
-            return;
-        }
-    }
-
-    // Create the directory (idempotent).
-    if let Err(e) = std::fs::create_dir_all(&subagents_dir) {
-        tracing::error!(
-            dir = %subagents_dir.display(),
-            error = %e,
-            "Failed to create subagents directory",
-        );
-        return;
-    }
-
-    // Write the embedded default definition.
-    let seed_path = subagents_dir.join("investigator.md");
-    let content = include_str!("../subagents/investigator.md");
-
-    match std::fs::write(&seed_path, content) {
-        Ok(()) => tracing::info!(
-            path = %seed_path.display(),
-            "Seeded default investigator subagent",
-        ),
-        Err(e) => tracing::error!(
-            path = %seed_path.display(),
-            error = %e,
-            "Failed to seed default subagent",
-        ),
-    }
 }
 
 /// The `/init` prompt — project-rules initialisation instructions.
@@ -551,7 +441,6 @@ fn dirs_fallback() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_oxide::skills::SkillRegistry;
 
     /// Exercise the local engine integration without activating snapshot hooks,
     /// a network client request, or production session switching.
@@ -588,140 +477,5 @@ mod tests {
         let restored = Session::open(store, id).await.unwrap();
         assert_eq!(restored.memory().messages()[0].content, "local input");
         restored.close().await.unwrap();
-    }
-
-    #[test]
-    fn test_seeds_when_no_skills_exist() {
-        let tmp = tempfile::tempdir().unwrap();
-        seed_default_skills(tmp.path());
-        let seeded = tmp
-            .path()
-            .join(".loomis")
-            .join("skills")
-            .join("skill-generator.md");
-        assert!(seeded.exists(), "seed file should be created");
-        let content = std::fs::read_to_string(&seeded).unwrap();
-        assert!(content.contains("name: skill-generator"));
-        assert!(content.contains("YAML frontmatter"));
-    }
-
-    #[test]
-    fn test_idempotent_when_skills_exist() {
-        let tmp = tempfile::tempdir().unwrap();
-        let skills_dir = tmp.path().join(".loomis").join("skills");
-        std::fs::create_dir_all(&skills_dir).unwrap();
-        // Create a user skill.
-        std::fs::write(
-            skills_dir.join("my-skill.md"),
-            "---\nname: my-skill\ndescription: User skill.\n---\nBody.",
-        )
-        .unwrap();
-
-        seed_default_skills(tmp.path());
-
-        // The default skill should NOT overwrite the user's skill.
-        let user_skill = std::fs::read_to_string(skills_dir.join("my-skill.md")).unwrap();
-        assert!(user_skill.contains("name: my-skill"));
-        // The seed file should not exist because .md files already existed.
-        assert!(
-            !skills_dir.join("skill-generator.md").exists(),
-            "seed file should not be created when skills already exist"
-        );
-    }
-
-    #[test]
-    fn test_idempotent_when_directory_missing() {
-        // No .loomis/ directory at all — seed should create it.
-        let tmp = tempfile::tempdir().unwrap();
-        let looms_dir = tmp.path().join(".loomis");
-        assert!(!looms_dir.exists(), "precondition: no .loomis dir");
-
-        seed_default_skills(tmp.path());
-
-        assert!(looms_dir.exists(), ".loomis should be created");
-        assert!(
-            looms_dir.join("skills").join("skill-generator.md").exists(),
-            "seed file should be created"
-        );
-    }
-
-    #[test]
-    fn test_seeded_skill_discovered_by_registry() {
-        let tmp = tempfile::tempdir().unwrap();
-        seed_default_skills(tmp.path());
-        let paths = vec![tmp.path().join(".loomis").join("skills")];
-        let reg = SkillRegistry::discover(&paths);
-        assert_eq!(reg.list().len(), 1);
-        let skill = reg.by_name("skill-generator").unwrap();
-        assert_eq!(skill.name, "skill-generator");
-        assert!(!skill.content.is_empty());
-        assert!(skill.content.contains("YAML frontmatter"));
-    }
-
-    #[test]
-    fn test_subagent_seeds_when_empty() {
-        let tmp = tempfile::tempdir().unwrap();
-        seed_default_subagents(tmp.path());
-        let seeded = tmp
-            .path()
-            .join(".loomis")
-            .join("subagents")
-            .join("investigator.md");
-        assert!(seeded.exists(), "seed file should be created");
-        let content = std::fs::read_to_string(&seeded).unwrap();
-        assert!(content.contains("name: investigator"));
-    }
-
-    #[test]
-    fn test_subagent_seed_idempotent_when_files_exist() {
-        let tmp = tempfile::tempdir().unwrap();
-        let subagents_dir = tmp.path().join(".loomis").join("subagents");
-        std::fs::create_dir_all(&subagents_dir).unwrap();
-        // Create a user definition.
-        std::fs::write(
-            subagents_dir.join("my-agent.md"),
-            "---\nname: my-agent\ndescription: User agent.\ntools: [read]\n---\nBody.",
-        )
-        .unwrap();
-
-        seed_default_subagents(tmp.path());
-
-        // The user's definition must not be overwritten.
-        let user_def = std::fs::read_to_string(subagents_dir.join("my-agent.md")).unwrap();
-        assert!(user_def.contains("name: my-agent"));
-        // The seed file should not exist because .md files already existed.
-        assert!(
-            !subagents_dir.join("investigator.md").exists(),
-            "seed file should not be created when definitions already exist"
-        );
-    }
-
-    #[test]
-    fn test_subagent_seed_creates_missing_dir() {
-        // No .loomis/ directory at all — seed should create it.
-        let tmp = tempfile::tempdir().unwrap();
-        let looms_dir = tmp.path().join(".loomis");
-        assert!(!looms_dir.exists(), "precondition: no .loomis dir");
-
-        seed_default_subagents(tmp.path());
-
-        assert!(looms_dir.exists(), ".loomis should be created");
-        assert!(
-            looms_dir.join("subagents").join("investigator.md").exists(),
-            "seed file should be created"
-        );
-    }
-
-    #[test]
-    fn test_seeded_subagent_discovered_by_registry() {
-        let tmp = tempfile::tempdir().unwrap();
-        seed_default_subagents(tmp.path());
-        let paths = vec![tmp.path().join(".loomis").join("subagents")];
-        let reg = SubagentRegistry::discover(&paths);
-        assert_eq!(reg.list().len(), 1);
-        let def = reg.by_name("investigator").unwrap();
-        assert_eq!(def.name, "investigator");
-        assert_eq!(def.tools, vec!["read", "ls", "glob", "grep", "calculator"]);
-        assert!(!def.system_prompt.is_empty());
     }
 }

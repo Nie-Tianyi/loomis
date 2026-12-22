@@ -98,7 +98,7 @@ loomis/                        # this repo — the application
 │   ├── Cargo.toml             # loomis-core + TUI deps (ratatui/crossterm/…)
 │   └── src/
 │       ├── main.rs            # dotenv/tracing/panic-hook → Runtime::build → tui::run
-│       └── tui/               # 10 modules — event loop, keyboard, rendering
+│       └── tui/               # Event loop, state, keyboard and rendering
 └── docs/                      # App docs (API payload examples; framework guides live in agent_oxide/docs/)
 agent_oxide/                   # sibling repo — the framework (open source)
 ├── Cargo.toml                 # [package] agent_oxide + [workspace] agent_oxide-macros
@@ -321,6 +321,14 @@ skill → plan_mode → profile → micro_compact → macro_compact →
 todo_list → sandbox.
 
 ### TUI module (`bins/loomis/src/tui/`)
+
+Keep terminal state in `app.rs`, runtime event handling in `app/events.rs`
+and mouse selection in `app/selection.rs`. Route keys in `input.rs`.
+`input/submission.rs` checks literal command prefixes before dispatch.
+`input/sessions.rs` applies confirmed session notices. Compose the frame in
+`ui.rs` and keep rendering helpers in `ui/`. Input drawing and cursor
+measurement share `ui/editor.rs`'s visual rows.
+
 ratatui + crossterm, pure presentation — no `agent_oxide` imports (the
 dependency was deleted from `bins/loomis/Cargo.toml`). Channel topology
 (both channel halves live in `loomis_core::Runtime`; the TUI's `App` holds a
