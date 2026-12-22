@@ -4,6 +4,7 @@ use super::*;
 use agent_oxide::{
     events::{EventKind, ToolStatus},
     persistence::{Trajectory, load_trajectory},
+    provider::Role,
 };
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};

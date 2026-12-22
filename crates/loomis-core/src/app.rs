@@ -1,8 +1,10 @@
-//! Agent assembly — wires all components together.
-
+//! Assemble the runtime around one validated workspace and JSONL session.
+//! Discover definitions before seeding the prompt. Bind child tools only
+//! after obtaining the live memory handle from the selected session.
 mod defaults;
+mod definitions;
+mod registry;
 
-use defaults::{seed_default_skills, seed_default_subagents};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -13,8 +15,8 @@ use agent_oxide::memory::{PendingHints, SharedMemory};
 use agent_oxide::observability::RunMetrics;
 
 use agent_oxide::skills::SkillRegistry;
-use agent_oxide::subagent::{SubagentRegistry, SubagentTool};
-use agent_oxide::tools::ToolRegistry;
+use agent_oxide::subagent::SubagentTool;
+
 use tokio::sync::mpsc;
 
 use agent_oxide::sandbox::SandboxConfig;
@@ -24,10 +26,7 @@ use crate::hooks::{
     TodoListHook,
 };
 use crate::runtime::BuildError;
-use crate::tools::{
-    AskUserQuestionTool, CalculatorTool, EditTool, EnterPlanModeTool, ExitPlanModeTool, GlobTool,
-    GrepTool, LsTool, ReadTool, ShellTool, SkillTool, TodoItem, TodoTool, WriteTool,
-};
+use crate::tools::TodoItem;
 use agent_oxide::engine::ResponseRouter;
 use agent_oxide::sandbox::audit_logger::AuditLogger;
 use agent_oxide::sandbox::resource_tracker::ResourceTracker;
@@ -37,9 +36,13 @@ use agent_oxide::engine::AgentEvent;
 
 /// Product of [`assemble`] — everything the runtime driver needs.
 pub(crate) struct AgentKit {
+    /// Engine transferred to the session driver at startup.
     pub agent: Agent<DeepSeekClient>,
+    /// Live snapshot handle retained across context switches.
     pub memory: SharedMemory,
+    /// Registered parent and child tool names for the frontend.
     pub tool_names: Vec<String>,
+    /// Main model displayed by the frontend.
     pub model: String,
     /// Receiving half of the agent-event channel — consumed by the frontend event loop.
     pub agent_rx: mpsc::UnboundedReceiver<AgentEvent>,
@@ -51,7 +54,7 @@ pub(crate) struct AgentKit {
     /// Queue for user hints injected during active agent runs.
     /// Drained by the agent loop before each LLM call.
     pub pending_hints: PendingHints,
-    /// Shared todo list state — written by [`TodoTool`], read by frontend status bars.
+    /// Shared todo list state — written by [`TodoTool`](crate::tools::TodoTool), read by frontend status bars.
     pub todos: Arc<RwLock<Vec<TodoItem>>>,
     /// Confirmed run counters for the frontend.
     pub run_metrics: Arc<RunMetrics>,
@@ -61,7 +64,7 @@ pub(crate) struct AgentKit {
     pub plan_dir: PathBuf,
     /// Discovered skills — read-only after startup.
     pub skill_registry: Arc<SkillRegistry>,
-    /// Currently active skills — written by [`SkillTool`], read by [`SkillHook`].
+    /// Currently active skills — written by [`SkillTool`](crate::tools::SkillTool), read by [`SkillHook`].
     pub active_skills: agent_oxide::skills::ActiveSkills,
     /// Tool names of the registered subagent tools (definition names) —
     /// consumed by frontends to render subagent tool summaries.
@@ -91,23 +94,9 @@ pub(crate) fn init_prompt(extra: Option<&str>) -> String {
     }
 }
 
-/// Assemble a fully-wired agent with all channels, tools, and hooks.
-///
-/// Crate-internal — frontends obtain the result via [`crate::Runtime::build`]
-/// (crate::runtime::Runtime::build).
-///
-/// # Assembly order
-///
-/// ```text
-/// 1. Channels           — agent_tx/agent_rx, response_router
-/// 2. Sandbox components — workspace, shell filter, resource tracker, audit
-/// 3. Skills             — discover from .loomis/skills/ and ~/.loomis/skills/
-/// 4. Tools              — file ops → subagent → meta → skill (see build_tool_registry)
-/// 5. LLM clients        — DeepSeek, subagent, profile, compaction
-/// 6. Hooks              — 9 hooks in registration order
-/// 7. Engine context     — wire everything into Agent + EngineContext
-/// ```
-///
+/// Build shared state and register hooks in execution order. Workspace
+/// validation and session failures abort startup. Discovery diagnostics go
+/// to the frontend only after the driver confirms the first open.
 /// The returned [`AgentKit`] carries all shared state the runtime driver needs.
 pub(crate) async fn assemble(
     config: &crate::CoreConfig,
@@ -117,13 +106,7 @@ pub(crate) async fn assemble(
     let workspace_root = config.workspace_root.as_path();
     let model = config.model.as_str();
     let flash_model = config.flash_model.as_str();
-    // Own the config here so `clone()` below dereferences to the value
-    // type (a `&T.clone()` would clone the reference).
-
-    // ── Channels ──────────────────────────────────────────────
     let (agent_tx, agent_rx) = mpsc::unbounded_channel::<AgentEvent>();
-
-    // ── Workspace filesystem ─────────────────────────────────
     let workspace =
         agent_oxide::sandbox::WorkspaceFs::new(workspace_root, &sandbox_config.filesystem)
             .map_err(|e| {
@@ -135,144 +118,59 @@ pub(crate) async fn assemble(
                 BuildError::Workspace(e)
             })?;
     let workspace = Arc::new(workspace);
-
-    // ── Shared intervention response router ───────────────────
     // The driver and all tool contexts must use the same reply router.
     let response_router = Arc::new(ResponseRouter::new());
-
-    // ── Pending hints queue ────────────────────────────────────
     // Decouples user hint injection from memory mutation so hints
     // never land between an assistant tool_calls message and its
     // tool results (which violates the provider API contract).
     let pending_hints = PendingHints::default();
-
-    // ── Plan mode state ───────────────────────────────────────
-    // Created before tools so EnterPlanModeTool / ExitPlanModeTool
-    // can be registered and included in tool_names.
     let plan_mode = Arc::new(PlanModeState::default());
     let plan_file_path = workspace_root.join(".loomis").join("plan.md");
     let plan_dir = workspace_root.join(".loomis").join("plan");
-
-    // ── Seed default skills ──────────────────────────────────
-    // If no skills exist yet, seed the default "skill-generator"
-    // skill so the user immediately has guidance on creating new skills.
-    seed_default_skills(workspace_root);
-
-    // ── Skills ────────────────────────────────────────────────
-    // Discover skills from project and user directories.
-    let skill_search_paths = vec![
-        workspace_root.join(".loomis").join("skills"),
-        dirs_fallback().join(".loomis").join("skills"),
-    ];
-    let skills = SkillRegistry::discover_with_diagnostics(&skill_search_paths);
-    let skill_registry = Arc::new(skills.registry);
-    let active_skills: agent_oxide::skills::ActiveSkills = Arc::new(RwLock::new(HashMap::new()));
-
-    // ── Subagents ─────────────────────────────────────────────
-    // Seed the default investigator definition, then discover Markdown
-    // definitions from project and user directories. Each definition
-    // becomes one tool named after its `name` field. Discover never
-    // fails — bad files are warned and skipped, missing dirs are empty.
-    seed_default_subagents(workspace_root);
-    let subagent_search_paths = vec![
-        workspace_root.join(".loomis").join("subagents"),
-        dirs_fallback().join(".loomis").join("subagents"),
-    ];
-    let subagents = SubagentRegistry::discover_with_diagnostics(&subagent_search_paths);
-    let subagent_registry = subagents.registry;
-    // Keep discovery problems out of prompts and persisted session messages.
-    sessions.startup_diagnostics = skills
-        .diagnostics
-        .into_iter()
-        .map(|issue| format!("Skill {issue}"))
-        .chain(
-            subagents
-                .diagnostics
-                .into_iter()
-                .map(|issue| format!("Subagent {issue}")),
-        )
-        .collect();
-
-    // ── Tool registry ────────────────────────────────────────
-    let mut registry = ToolRegistry::new();
-
-    // Shared todo-list state — the TodoTool writes it, frontends read it.
     let todo_state = Arc::new(RwLock::new(Vec::<TodoItem>::new()));
-
-    registry.register(Arc::new(CalculatorTool));
-    registry.register(Arc::new(ReadTool::new(workspace.clone())));
-    registry.register(Arc::new(EditTool::new(workspace.clone())));
-    registry.register(Arc::new(WriteTool::new(workspace.clone())));
-    registry.register(Arc::new(GlobTool::new(workspace.clone())));
-    registry.register(Arc::new(GrepTool::new(workspace.clone())));
-    registry.register(Arc::new(LsTool::new(workspace.clone())));
-    registry.register(Arc::new(ShellTool::new(
-        workspace_root.to_path_buf(),
-        sandbox_config,
-    )));
-
-    // ── Memory ───────────────────────────────────────────────
-
-    // ── Run metrics ──────────────────────────
     let run_metrics = Arc::new(RunMetrics::new());
-
-    // ── LLM Clients ─────────────────────────────────────────────
     let client = DeepSeekClient::new(&config.api_key);
     #[cfg(test)]
     let client = match &config.test_endpoint {
         Some(endpoint) => client.with_base_url(endpoint),
         None => client,
     };
-    let subagent_client = client.clone(); // clone before client is moved into EngineContext
 
-    // ── Subagent tools are registered below, after the parent tool set is
-    // complete — the parent registry handed to SubagentTool::new must not
-    // contain subagent tools (recursion is prevented by construction).
-
-    // AskUserQuestionTool — lets the LLM ask the user questions.
-    registry.register(Arc::new(AskUserQuestionTool));
-
-    // TodoTool — lets the LLM manage a structured task list (plan).
-    let todo_tool = TodoTool::new(todo_state.clone());
-    registry.register(Arc::new(todo_tool));
-
-    // EnterPlanModeTool — lets the LLM activate plan mode autonomously.
-    let enter_plan_tool = EnterPlanModeTool::new(plan_mode.clone(), plan_file_path.clone());
-    registry.register(Arc::new(enter_plan_tool));
-
-    // ExitPlanModeTool — lets the LLM present the plan for user approval
-    // and deactivate plan mode. On approval, archives the plan to .loomis/plan/.
-    let exit_plan_tool =
-        ExitPlanModeTool::new(plan_mode.clone(), plan_file_path.clone(), plan_dir.clone());
-    registry.register(Arc::new(exit_plan_tool));
-
-    // SkillTool — lets the LLM load named skill instructions.
-    registry.register(Arc::new(SkillTool::new(
+    // Scanning both roots involves synchronous directory and file reads.
+    let root = workspace_root.to_owned();
+    let definitions::Definitions {
+        skills: skill_registry,
+        subagents: subagent_registry,
+        diagnostics,
+    } = tokio::task::spawn_blocking(move || definitions::discover(&root))
+        .await
+        .map_err(|error| {
+            BuildError::Engine(agent_oxide::AgentError::Memory(format!(
+                "discover definitions: {error}"
+            )))
+        })?;
+    sessions.startup_diagnostics = diagnostics;
+    let active_skills: agent_oxide::skills::ActiveSkills = Arc::new(RwLock::new(HashMap::new()));
+    let mut registry = registry::parent_tools(
+        workspace,
+        workspace_root,
+        sandbox_config,
+        plan_mode.clone(),
+        todo_state.clone(),
         skill_registry.clone(),
         active_skills.clone(),
-    )));
-    // ── Subagent tools (Markdown-defined; one tool per definition) ──
-    // Registered after all parent tools so the registry handed to
-    // SubagentTool::new contains no subagent tools (the framework's
-    // recursion-prevention contract). Definitions without a `model`
-    // field fall back to `flash_model` — the same "subagents run on the
-    // cheap model" behaviour as before 0.7.0.
-    let mut subagent_names: Vec<String> = Vec::new();
-    // Parent tools need the live read handle before registering subagents.
-    let mut names = registry
+    );
+    let children = definitions::select_children(&registry, &subagent_registry);
+    let subagent_names: Vec<_> = children.iter().map(|child| child.name.clone()).collect();
+    let mut tool_names = registry
         .iter()
         .map(|(name, _)| name.to_string())
         .collect::<Vec<_>>();
-    names.extend(
-        subagent_registry
-            .list()
-            .iter()
-            .filter(|d| !registry.has(&d.name))
-            .map(|d| d.name.clone()),
-    );
+    tool_names.extend(subagent_names.iter().cloned());
+    tool_names.sort_unstable();
     let system_prompt_hook = SystemPromptHook::new(
         workspace_root.to_path_buf(),
-        names,
+        tool_names.clone(),
         skill_registry.clone(),
         Arc::new(subagent_registry.clone()),
     );
@@ -284,45 +182,41 @@ pub(crate) async fn assemble(
     .map_err(|e| BuildError::Engine(agent_oxide::AgentError::Memory(e.to_string())))?;
     // Keep the fresh workspace seed separate from any resumed conversation.
     sessions.initial = initial;
-    let session = if let Some(value) = &config.resume {
-        let id = value.parse().map_err(|_| {
+    let resume = config
+        .resume
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| {
             BuildError::Engine(agent_oxide::AgentError::Memory(
                 "Expected a session UUID".into(),
             ))
         })?;
-        agent_oxide::persistence::Session::open(sessions.store.clone(), id).await
-    } else {
-        agent_oxide::persistence::Session::create_with_messages(
-            sessions.store.clone(),
-            sessions.initial.clone(),
-        )
+    let session = sessions
+        .open(resume)
         .await
-    }
-    .map_err(|error| BuildError::Engine(error.into()))?;
+        .map_err(|error| BuildError::Engine(error.into()))?;
     let memory = session.shared_memory();
-    for def in subagent_registry.list() {
-        if registry.has(&def.name) {
-            tracing::warn!(
-                name = %def.name,
-                "subagent definition skipped — a parent tool with this name already exists",
-            );
-            continue;
-        }
-        let tool = SubagentTool::new(
-            subagent_client.clone(),
-            def.clone(),
-            &registry,
-            memory.clone(),
-            flash_model,
-        );
-        registry.register(Arc::new(tool));
-        subagent_names.push(def.name.clone());
-    }
 
-    let tool_names: Vec<String> = registry.iter().map(|(n, _)| n.to_string()).collect();
+    // Finish building every child against the immutable parent registry
+    // before registering the first one, independent of discovery order.
+    let child_tools: Vec<_> = children
+        .into_iter()
+        .map(|definition| {
+            SubagentTool::new(
+                client.clone(),
+                definition,
+                &registry,
+                memory.clone(),
+                flash_model,
+            )
+        })
+        .collect();
+    for tool in child_tools {
+        registry.register(Arc::new(tool));
+    }
     let registry = Arc::new(registry);
 
-    // ── Sandbox components ────────────────────────────────────
     let shell_filter = ShellFilter::from_config(sandbox_config);
     // Execution chain for user `!command` runs — same config as the
     // ShellTool's own runner (both built from sandbox_config).
@@ -333,14 +227,12 @@ pub(crate) async fn assemble(
     let resource_tracker = Arc::new(ResourceTracker::new(sandbox_config));
     let audit_logger = Arc::new(AuditLogger::new(sandbox_config, workspace_root));
 
-    // ── Hooks ─────────────────────────────────────────────────
-
     // PlanModeHook — restricts tools in plan mode, injects plan-mode prompt.
     let plan_mode_hook = PlanModeHook::new(
         plan_mode.clone(),
-        plan_file_path.clone(),
+        plan_file_path,
         workspace_root.to_path_buf(),
-        subagent_registry.clone(),
+        subagent_registry,
     );
 
     // SandboxHook — shell approval, resource tracking, audit logging
@@ -379,7 +271,6 @@ pub(crate) async fn assemble(
         Box::new(approval_hook),
     ];
 
-    // ── Engine context (via builder) ─────────────────────────
     let context = EngineContext::from_session(client, session, registry, model)
         .response_router(response_router.clone())
         .cancellation(sessions.stop.subscribe())
@@ -416,31 +307,10 @@ pub(crate) async fn assemble(
         shell_runner,
     })
 }
-
-// ── Helpers ──────────────────────────────────────────────────────────────────────
-
-/// Best-effort home directory — `HOME` on Unix, `USERPROFILE` on Windows.
-fn dirs_fallback() -> std::path::PathBuf {
-    #[cfg(windows)]
-    {
-        if let Ok(dir) = std::env::var("USERPROFILE") {
-            return std::path::PathBuf::from(dir);
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(dir) = std::env::var("HOME") {
-            return std::path::PathBuf::from(dir);
-        }
-    }
-    std::path::PathBuf::from(".")
-}
-
-// ── Tests ──────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_oxide::tools::ToolRegistry;
 
     /// Exercise the local engine integration without activating snapshot hooks,
     /// a network client request, or production session switching.

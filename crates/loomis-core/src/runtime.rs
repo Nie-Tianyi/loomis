@@ -23,13 +23,11 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use agent_oxide::deepseek::DeepSeekClient;
 use agent_oxide::engine::{Agent, AgentEvent, ResponseRouter};
-use agent_oxide::memory::{Memory, PendingHints, SharedMemory};
+use agent_oxide::memory::{PendingHints, SharedMemory};
 use agent_oxide::observability::RunMetrics;
 
-use agent_oxide::provider::Role;
 use agent_oxide::sandbox::shell_filter::{CommandVerdict, ShellFilter};
 use agent_oxide::skills::{ActiveSkills, SkillRegistry};
-use futures_util::FutureExt;
 use tokio::sync::mpsc;
 
 use crate::InterventionResponse;
@@ -37,7 +35,6 @@ use crate::app::{self, AgentKit};
 use crate::config::CoreConfig;
 use crate::hooks::PlanModeState;
 use crate::tools::{TodoItem, archive_plan};
-use crate::user_shell::execute_shell_command;
 
 mod sessions;
 pub use sessions::SessionNotice;
@@ -89,7 +86,7 @@ pub struct Runtime {
 struct RuntimeInner {
     /// Transferred to the driver once on spawn.
     agent: Mutex<Option<Agent<DeepSeekClient>>>,
-    /// Active only when the integration path was explicitly selected.
+    /// Session store and frontend replies for this runtime.
     sessions: Sessions,
     /// Awaited after terminal cleanup to surface final synchronization errors.
     driver: Mutex<Option<tokio::task::JoinHandle<Result<(), String>>>>,
@@ -272,10 +269,7 @@ impl Runtime {
             .expect("agent lock poisoned")
             .take()
             .expect("agent already taken");
-        let task =
-            tokio::spawn(
-                async move { sessions::drive(&inner, &inner.sessions, agent, cmd_rx).await },
-            );
+        let task = tokio::spawn(async move { sessions::drive(&inner, agent, cmd_rx).await });
         *self.inner.driver.lock().expect("driver lock poisoned") = Some(task);
         agent_rx
     }

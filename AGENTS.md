@@ -22,6 +22,19 @@ This file provides guidance to Codex (claude.ai/code) when working with code in 
 
 ## JSONL sessions
 
+Keep command dispatch in `runtime/sessions.rs`. The scheduler in
+`runtime/sessions/schedule.rs` drains runs before handoff and queues idle
+edits in arrival order. `transition.rs` validates saved state before a
+switch and checks the active ID after it. `actions.rs` handles skill edits
+and local shell commands.
+
+During startup, `app/definitions.rs` discovers definitions and resolves child
+permissions against the parent tools built by `app/registry.rs`. Construct
+all child tools before registering any of them. Keep the prompt and the UI
+on the same sorted tool list. `hooks/profile_hook/synthesis.rs` owns the
+bounded model request and partial profile merge. Omitted fields preserve
+existing preferences. Never log model response bodies.
+
 Await `Runtime::build` and `shutdown_and_wait` after terminal cleanup.
 The driver in `runtime/sessions.rs` owns one exclusive writer under
 `.loomis/threads/<uuid>.jsonl`. The TUI polls `SessionNotice` for confirmed

@@ -24,16 +24,18 @@
 //! to the flash model with a structured prompt, and merges the parsed
 //! results into the profile. The engine awaits synthesis before Done.
 
+mod synthesis;
+#[cfg(test)]
+mod tests;
+
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use agent_oxide::engine::{AgentHook, RunOutcome, ToolOutcome};
 use agent_oxide::memory::SharedMemory;
-use agent_oxide::provider::{CompletionRequest, FinishReason, Message, Role, ToolCall};
+use agent_oxide::provider::ToolCall;
 
-use crate::profile::{
-    PROFILE_MARKER, ProfileStore, Verbosity, build_profile_system_message, has_cjk, truncate,
-};
+use crate::profile::{PROFILE_MARKER, ProfileStore, build_profile_system_message, has_cjk};
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -43,16 +45,6 @@ use crate::profile::{
 /// consumes a few hundred tokens.  Five sessions is frequent enough
 /// to pick up on preferences quickly without wasting API calls.
 const SYNTHESIS_INTERVAL: u64 = 5;
-
-/// How many recent user + assistant messages to include as context
-/// for the synthesis prompt.
-const SYNTHESIS_CONTEXT_SIZE: usize = 10;
-
-/// Maximum bytes per message included in the synthesis prompt.
-/// Longer messages are truncated to keep the prompt compact.
-const SYNTHESIS_MSG_MAX_BYTES: usize = 1000;
-
-// ── ProfileHook ──────────────────────────────────────────────────────────────
 
 /// Agent hook that collects user behaviour signals, periodically
 /// synthesises them via LLM, and injects a `[PROFILE]` System message
@@ -81,8 +73,6 @@ impl AgentHook for ProfileHook {
         "profile"
     }
 
-    // ── Run lifecycle ────────────────────────────────────────────
-
     /// Detect the user's language from their first few messages.
     ///
     /// Uses a crude CJK heuristic (Unicode block range check) that
@@ -97,7 +87,10 @@ impl AgentHook for ProfileHook {
         _memory: &SharedMemory,
         _ctx: &mut agent_oxide::HookContext<'_>,
     ) {
-        let mut store = self.store.write().expect("profile store lock poisoned");
+        let Ok(mut store) = self.store.write() else {
+            tracing::error!("Cannot update profile: store lock poisoned");
+            return;
+        };
 
         // Sticky: once we've detected Chinese, don't regress.
         if store.profile.language_preference != "zh-CN" && has_cjk(user_input) {
@@ -117,13 +110,20 @@ impl AgentHook for ProfileHook {
         ctx: &mut agent_oxide::HookContext<'_>,
     ) {
         let needs_synthesis = {
-            let mut store = self.store.write().expect("profile store lock poisoned");
+            let Ok(mut store) = self.store.write() else {
+                tracing::error!("Cannot update profile: store lock poisoned");
+                return;
+            };
 
-            store.profile.total_sessions += 1;
+            // A hand-edited profile can contain stale or out-of-range counters.
+            store.profile.total_sessions = store.profile.total_sessions.saturating_add(1);
             store.profile.updated_at = agent_oxide::util::iso8601_now();
             store.save();
 
-            store.profile.total_sessions - store.profile.last_synthesis_session
+            store
+                .profile
+                .total_sessions
+                .saturating_sub(store.profile.last_synthesis_session)
                 >= SYNTHESIS_INTERVAL
         };
 
@@ -131,8 +131,6 @@ impl AgentHook for ProfileHook {
             self.run_synthesis(memory, ctx).await;
         }
     }
-
-    // ── Tool tracking ────────────────────────────────────────────
 
     /// Record each completed request once without storing its payload.
     /// Only hooks that approved a call receive its terminal outcome.
@@ -146,17 +144,15 @@ impl AgentHook for ProfileHook {
             .tool_stats
             .entry(tool_call.function.name.clone())
             .or_default();
-        stats.total_calls += 1;
+        stats.total_calls = stats.total_calls.saturating_add(1);
         match outcome {
-            ToolOutcome::Success(_) => stats.successes += 1,
-            ToolOutcome::Failed(_) => stats.failures += 1,
-            ToolOutcome::Aborted(_) => stats.aborted += 1,
+            ToolOutcome::Success(_) => stats.successes = stats.successes.saturating_add(1),
+            ToolOutcome::Failed(_) => stats.failures = stats.failures.saturating_add(1),
+            ToolOutcome::Aborted(_) => stats.aborted = stats.aborted.saturating_add(1),
             // Keep the existing derived rejection counter for older profiles.
             ToolOutcome::Rejected(_) => {}
         }
     }
-
-    // ── System message injection ─────────────────────────────────
 
     /// Refresh the `[PROFILE]` System message.
     ///
@@ -177,643 +173,5 @@ impl AgentHook for ProfileHook {
             PROFILE_MARKER,
             vec![build_profile_system_message(&store.profile)],
         )?)
-    }
-}
-
-// ── Synthesis (private helpers) ──────────────────────────────────────────────
-
-impl ProfileHook {
-    /// Run the LLM-driven profile synthesis.
-    ///
-    /// Collects recent conversation context, sends a structured
-    /// prompt to the flash model, and merges the returned signals
-    /// into the profile. Drop both read guards before awaiting the model.
-    async fn run_synthesis(&self, memory: &SharedMemory, ctx: &mut agent_oxide::HookContext<'_>) {
-        // ── Gather input under locks (released before the LLM call) ──
-        let (profile_json, context_text) = {
-            let mem = memory.read().expect("memory lock poisoned");
-            let store = self.store.read().expect("profile store lock poisoned");
-
-            let profile_json = serde_json::to_string_pretty(&store.profile).unwrap_or_default();
-
-            let recent: Vec<String> = mem
-                .messages()
-                .iter()
-                .rev()
-                .filter(|m| matches!(m.role, Role::User | Role::Assistant))
-                .take(SYNTHESIS_CONTEXT_SIZE)
-                .map(|m| {
-                    format!(
-                        "[{}]: {}",
-                        m.role.label(),
-                        truncate(&m.content, SYNTHESIS_MSG_MAX_BYTES)
-                    )
-                })
-                .collect();
-
-            (profile_json, recent.join("\n\n"))
-        };
-
-        // ── Call the flash model ──
-        let prompt = build_synthesis_prompt(&profile_json, &context_text);
-        let request =
-            CompletionRequest::new(&self.flash_model, vec![Message::new(Role::User, prompt)]);
-
-        let result = ctx.generate(request).await;
-
-        match result {
-            Ok(resp) => {
-                let Some(choice) = resp.choices.into_iter().next() else {
-                    tracing::warn!("Profile synthesis returned no choices");
-                    return;
-                };
-                let text = choice.message.content.unwrap_or_default();
-                if choice.finish_reason != Some(FinishReason::Stop)
-                    || text.trim().is_empty()
-                    || choice
-                        .message
-                        .tool_calls
-                        .is_some_and(|calls| !calls.is_empty())
-                {
-                    tracing::warn!("Discarding incomplete or invalid profile synthesis");
-                    return;
-                }
-
-                if let Some(update) = parse_synthesis_response(&text) {
-                    let mut store = self.store.write().expect("profile store lock poisoned");
-
-                    // Merge only non-empty fields — empty arrays mean
-                    // "no new evidence" and should not overwrite.
-                    if !update.preferences.is_empty() {
-                        store.profile.preferences = update.preferences;
-                    }
-                    if !update.avoidances.is_empty() {
-                        store.profile.avoidances = update.avoidances;
-                    }
-                    if !update.expertise_signals.is_empty() {
-                        store.profile.expertise_signals = update.expertise_signals;
-                    }
-                    if !update.coding_conventions.is_empty() {
-                        store.profile.coding_conventions = update.coding_conventions;
-                    }
-
-                    store.profile.verbosity = update.verbosity;
-
-                    if !update.language_preference.is_empty()
-                        && update.language_preference != store.profile.language_preference
-                    {
-                        store.profile.language_preference = update.language_preference;
-                    }
-
-                    store.profile.last_synthesis_session = store.profile.total_sessions;
-                    store.profile.updated_at = agent_oxide::util::iso8601_now();
-                    store.save();
-                }
-            }
-            Err(_) => {
-                // Don't advance last_synthesis_session — we'll retry
-                // on the next run instead of skipping an interval.
-                tracing::warn!("Profile synthesis failed. Retrying on the next run",);
-            }
-        }
-    }
-}
-
-// ── Synthesis prompt ─────────────────────────────────────────────────────────
-
-/// Build the structured prompt sent to the flash model for profile synthesis.
-///
-/// The prompt asks the model to extract user behaviour signals from
-/// recent conversation context and return a JSON object.  We
-/// explicitly instruct the model to be conservative — only signals
-/// clearly supported by evidence should be added.
-fn build_synthesis_prompt(profile_json: &str, context_text: &str) -> String {
-    format!(
-        "\
-You are analysing a user's interaction patterns with an AI coding assistant.
-
-## Current profile
-
-```json
-{profile_json}
-```
-
-## Recent conversation context
-
-{context_text}
-
-## Task
-
-Based EXCLUSIVELY on the conversation context above, update the
-following profile fields.  Be conservative — only add signals clearly
-supported by concrete evidence in the conversation.  Merge new
-insights with existing values — do NOT discard valid previous
-observations unless the conversation explicitly contradicts them.
-
-Return ONLY valid JSON (no markdown, no preamble) with these fields:
-
-- \"preferences\": array of strings — what the user clearly prefers
-  (e.g. \"先解释再写代码\", \"functional patterns\")
-- \"avoidances\": array of strings — things the user clearly avoids
-  or dislikes (e.g. \"过度抽象\", \"unsafe code\")
-- \"expertise_signals\": array of strings — demonstrable skill level
-  indicators (e.g. \"Rust 中级\", \"TypeScript 新手\")
-- \"coding_conventions\": array of strings — observed coding style
-  (e.g. \"snake_case\", \"中文注释\", \"2-space indent\")
-- \"verbosity\": one of \"concise\", \"normal\", \"detailed\" —
-  inferred from whether the user asks for more or less detail
-- \"language_preference\": \"zh-CN\" or \"en-US\"
-
-If there is no new evidence for a field, return an empty array (or
-the current verbosity / language_preference value unchanged).  Do NOT
-invent signals."
-    )
-}
-
-// ── Response parsing ─────────────────────────────────────────────────────────
-
-/// Deserialized output from the synthesis LLM.
-///
-/// All fields default to empty / the [`Verbosity`] default so a
-/// partial response is safely mergeable.
-#[derive(Debug, serde::Deserialize)]
-struct SynthesisUpdate {
-    #[serde(default)]
-    preferences: Vec<String>,
-    #[serde(default)]
-    avoidances: Vec<String>,
-    #[serde(default)]
-    expertise_signals: Vec<String>,
-    #[serde(default)]
-    coding_conventions: Vec<String>,
-    #[serde(default)]
-    verbosity: Verbosity,
-    #[serde(default)]
-    language_preference: String,
-}
-
-/// Extract a [`SynthesisUpdate`] from the raw LLM response text.
-///
-/// Handles three common LLM output patterns:
-/// 1. Pure JSON (`{"preferences": [...]}`)
-/// 2. JSON inside a markdown code fence (` ```json ... ``` `)
-/// 3. JSON with trailing text (finds the outermost `{…}`)
-///
-/// Returns `None` when no valid JSON object can be located.
-fn parse_synthesis_response(text: &str) -> Option<SynthesisUpdate> {
-    let json_str = extract_json_object(text)?;
-
-    match serde_json::from_str::<SynthesisUpdate>(json_str) {
-        Ok(update) => Some(update),
-        Err(e) => {
-            tracing::debug!(
-                error = %e,
-                raw = %text.chars().take(200).collect::<String>(),
-                "Failed to parse synthesis response as JSON"
-            );
-            None
-        }
-    }
-}
-
-/// Locate a JSON object (`{…}`) in arbitrary text, preferring the
-/// content inside a ` ```json ` code fence when present.
-fn extract_json_object(text: &str) -> Option<&str> {
-    // Pattern 1: ```json … ``` block
-    if let Some(start) = text.find("```json") {
-        let after_fence = &text[start + 7..];
-        if let Some(end) = after_fence.find("```") {
-            return Some(after_fence[..end].trim());
-        }
-    }
-
-    // Pattern 2: bare { … }
-    let open = text.find('{')?;
-    let close = text.rfind('}')?;
-    if close > open {
-        Some(&text[open..=close])
-    } else {
-        None
-    }
-}
-
-// ── Tests ───────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
-    use agent_oxide::memory::Memory;
-    use agent_oxide::provider::LLMClient;
-
-    use super::*;
-    use crate::profile::Verbosity;
-
-    // ── Helpers ──────────────────────────────────────────────────
-
-    /// Build a minimal `ProfileHook` for testing lifecycle callbacks.
-    ///
-    /// Uses a temp directory so profile.json is never written to the
-    /// real project during tests.
-    fn make_hook(tmp: &tempfile::TempDir) -> ProfileHook {
-        ProfileHook::new(tmp.path().to_path_buf(), "deepseek-chat".to_string())
-    }
-
-    fn make_memory() -> SharedMemory {
-        SharedMemory::default()
-    }
-
-    /// A dummy ToolCall for tests that only need the name.
-    fn dummy_tool_call(name: &str) -> ToolCall {
-        ToolCall {
-            index: 0,
-            id: format!("call_{name}"),
-            kind: agent_oxide::provider::ToolCallKind::Function,
-            function: agent_oxide::provider::ToolCallFunction {
-                name: name.to_string(),
-                arguments: "{}".to_string(),
-            },
-        }
-    }
-
-    // ── [PROFILE] injection ──────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_injects_profile_message() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hook = make_hook(&tmp);
-        let mut memory = Memory::new();
-
-        crate::hooks::edit(&hook, &mut memory).await;
-
-        let mem = &memory;
-        let profile_msg = mem
-            .messages()
-            .iter()
-            .find(|m| m.role == Role::System && m.content.starts_with(PROFILE_MARKER));
-
-        assert!(
-            profile_msg.is_some(),
-            "expected [PROFILE] System message after before_llm_call"
-        );
-        let content = &profile_msg.unwrap().content;
-        assert!(
-            content.contains("Sessions:"),
-            "should contain session count"
-        );
-        assert!(content.contains("Language:"), "should contain language");
-    }
-
-    #[tokio::test]
-    async fn test_removes_old_profile_message_on_refresh() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hook = make_hook(&tmp);
-        let mut memory = Memory::new();
-
-        // Pre-seed with a stale [PROFILE] message.
-        {
-            let mem = &mut memory;
-            mem.push(Message::new(
-                Role::System,
-                "[PROFILE]\n- Sessions: 1\n- Language: en-US",
-            ));
-        }
-
-        // Run the hook — should replace, not duplicate.
-        crate::hooks::edit(&hook, &mut memory).await;
-
-        let mem = &memory;
-        let count = mem
-            .messages()
-            .iter()
-            .filter(|m| m.role == Role::System && m.content.starts_with(PROFILE_MARKER))
-            .count();
-        assert_eq!(
-            count, 1,
-            "[PROFILE] message should be unique (not duplicated)"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_preserves_non_profile_system_messages() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hook = make_hook(&tmp);
-        let mut memory = Memory::new();
-
-        // Pre-seed with a regular System message.
-        {
-            let mem = &mut memory;
-            mem.push(Message::new(Role::System, "Regular system prompt"));
-        }
-
-        crate::hooks::edit(&hook, &mut memory).await;
-
-        let mem = &memory;
-        assert!(
-            mem.messages()
-                .iter()
-                .any(|m| m.role == Role::System && m.content == "Regular system prompt"),
-            "non-profile System messages should survive"
-        );
-    }
-
-    // ── Tool tracking ────────────────────────────────────────────
-
-    #[test]
-    fn test_tracks_tool_call_stats() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hook = make_hook(&tmp);
-        let _memory = make_memory();
-
-        let tc = dummy_tool_call("read");
-
-        // Simulate: call -> success, call -> failure, call -> success.
-        hook.on_tool_finish("test", &tc, ToolOutcome::Success("output"));
-        // total=1, success=1, fail=0
-
-        hook.on_tool_finish("test", &tc, ToolOutcome::Failed("permission denied"));
-        // total=2, success=1, fail=1
-
-        hook.on_tool_finish("test", &tc, ToolOutcome::Success("output"));
-        // total=3, success=2, fail=1
-
-        let store = hook.store.read().unwrap();
-        let stats = store.profile.tool_stats.get("read").unwrap();
-        assert_eq!(stats.total_calls, 3);
-        assert_eq!(stats.successes, 2);
-        assert_eq!(stats.failures, 1);
-    }
-
-    #[test]
-    fn test_tracks_multiple_tools_independently() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hook = make_hook(&tmp);
-        let _memory = make_memory();
-
-        let read_tc = dummy_tool_call("read");
-        let edit_tc = dummy_tool_call("edit");
-
-        hook.on_tool_finish("test", &read_tc, ToolOutcome::Success(""));
-
-        hook.on_tool_finish("test", &edit_tc, ToolOutcome::Success(""));
-
-        hook.on_tool_finish("test", &edit_tc, ToolOutcome::Failed(""));
-
-        let store = hook.store.read().unwrap();
-        assert_eq!(store.profile.tool_stats.get("read").unwrap().total_calls, 1);
-        assert_eq!(store.profile.tool_stats.get("edit").unwrap().total_calls, 2);
-    }
-
-    #[test]
-    fn aborted_and_rejected_requests_have_separate_counts() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hook = make_hook(&tmp);
-
-        let tc = dummy_tool_call("shell");
-        hook.on_tool_finish("test", &tc, ToolOutcome::Rejected("policy"));
-        hook.on_tool_finish("test", &tc, ToolOutcome::Aborted("cancelled"));
-
-        let store = hook.store.read().unwrap();
-        let stats = store.profile.tool_stats.get("shell").unwrap();
-        assert_eq!(stats.total_calls, 2);
-        assert_eq!(stats.aborted, 1);
-        assert_eq!(stats.successes, 0);
-        assert_eq!(stats.failures, 0);
-        assert_eq!(stats.rejected(), 1);
-    }
-
-    // ── Language detection ───────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_language_detection_chinese() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hook = make_hook(&tmp);
-        let memory = make_memory();
-
-        hook.on_run_start(
-            "test",
-            "帮我写一个函数",
-            &memory,
-            &mut agent_oxide::HookContext::default(),
-        )
-        .await;
-
-        let store = hook.store.read().unwrap();
-        assert_eq!(store.profile.language_preference, "zh-CN");
-    }
-
-    #[tokio::test]
-    async fn test_language_sticks_after_detection() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hook = make_hook(&tmp);
-        let memory = make_memory();
-
-        // First message: Chinese.
-        hook.on_run_start(
-            "s1",
-            "你好",
-            &memory,
-            &mut agent_oxide::HookContext::default(),
-        )
-        .await;
-        // Second message: English.
-        hook.on_run_start(
-            "s2",
-            "hello world",
-            &memory,
-            &mut agent_oxide::HookContext::default(),
-        )
-        .await;
-
-        let store = hook.store.read().unwrap();
-        assert_eq!(
-            store.profile.language_preference, "zh-CN",
-            "should remain zh-CN after English-only message"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_language_stays_en_for_ascii() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hook = make_hook(&tmp);
-        let memory = make_memory();
-
-        hook.on_run_start(
-            "test",
-            "write a function",
-            &memory,
-            &mut agent_oxide::HookContext::default(),
-        )
-        .await;
-
-        let store = hook.store.read().unwrap();
-        assert_eq!(store.profile.language_preference, "en-US");
-    }
-
-    struct SynthesisClient(std::sync::atomic::AtomicUsize);
-
-    impl LLMClient for SynthesisClient {
-        async fn generate(
-            &self,
-            request: CompletionRequest,
-        ) -> Result<agent_oxide::provider::CompletionResponse, agent_oxide::provider::ProviderError>
-        {
-            tokio::task::yield_now().await;
-            assert_eq!(request.model, "mock");
-            let attempt = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if attempt == 0 {
-                return Err(agent_oxide::provider::ProviderError::Parse("retry".into()));
-            }
-            Ok(serde_json::from_value(serde_json::json!({
-                "id": "mock", "object":"chat.completion", "created":0, "model":"mock",
-                "choices":[{"index":0, "finish_reason":if attempt == 1 { "length" } else { "stop" }, "message":{
-                    "role":"assistant", "content":r#"{"preferences":["brief"]}"#
-                }}]
-            }))
-            .unwrap())
-        }
-
-        async fn stream(
-            &self,
-            _: CompletionRequest,
-        ) -> Result<
-            futures_util::stream::BoxStream<
-                'static,
-                Result<agent_oxide::provider::StreamChunk, agent_oxide::provider::ProviderError>,
-            >,
-            agent_oxide::provider::ProviderError,
-        > {
-            unreachable!()
-        }
-    }
-
-    #[tokio::test]
-    async fn synthesis_retries_after_failure_and_drops_cancelled_work() {
-        use std::sync::atomic::Ordering;
-        let tmp = tempfile::tempdir().unwrap();
-        let hook = ProfileHook::new(tmp.path().to_owned(), "mock".into());
-        let client = SynthesisClient(Default::default());
-        let memory = SharedMemory::from(Memory::from(vec![Message::new(Role::User, "hello")]));
-        let outcome = RunOutcome::Success {
-            answer: "done".into(),
-        };
-        for _ in 0..4 {
-            hook.on_run_finish(
-                "s",
-                &outcome,
-                &memory,
-                &mut agent_oxide::HookContext::new(&client),
-            )
-            .await;
-        }
-        assert_eq!(client.0.load(Ordering::SeqCst), 0);
-        hook.on_run_finish(
-            "s",
-            &outcome,
-            &memory,
-            &mut agent_oxide::HookContext::new(&client),
-        )
-        .await;
-        assert_eq!(client.0.load(Ordering::SeqCst), 1);
-        assert_eq!(hook.store.read().unwrap().profile.last_synthesis_session, 0);
-        {
-            let mut context = agent_oxide::HookContext::new(&client);
-            let mut pending =
-                std::pin::pin!(hook.on_run_finish("s", &outcome, &memory, &mut context));
-            assert!(futures_util::poll!(&mut pending).is_pending());
-            assert!(memory.read().is_ok());
-            assert!(hook.store.try_write().is_ok());
-        }
-        assert_eq!(hook.store.read().unwrap().profile.last_synthesis_session, 0);
-        hook.on_run_finish(
-            "s",
-            &outcome,
-            &memory,
-            &mut agent_oxide::HookContext::new(&client),
-        )
-        .await;
-        // A truncated response can still contain a complete JSON object.
-        {
-            let store = hook.store.read().unwrap();
-            assert_eq!(store.profile.last_synthesis_session, 0);
-            assert!(store.profile.preferences.is_empty());
-        }
-        hook.on_run_finish(
-            "s",
-            &outcome,
-            &memory,
-            &mut agent_oxide::HookContext::new(&client),
-        )
-        .await;
-        let store = hook.store.read().unwrap();
-        assert_eq!(store.profile.last_synthesis_session, 8);
-        assert_eq!(store.profile.preferences, ["brief"]);
-    }
-
-    // ── Session counter ──────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_total_sessions_incremented() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hook = make_hook(&tmp);
-        let memory = make_memory();
-
-        // Run fewer than SYNTHESIS_INTERVAL iterations so the
-        // test stays in the rule-engine code path (no LLM call).
-        // The increment logic is independent of synthesis triggering.
-        for _ in 0..4 {
-            hook.on_run_finish(
-                "test",
-                &RunOutcome::Cancelled,
-                &memory,
-                &mut agent_oxide::HookContext::default(),
-            )
-            .await;
-        }
-
-        let store = hook.store.read().unwrap();
-        assert_eq!(store.profile.total_sessions, 4);
-    }
-
-    // ── Response parsing ─────────────────────────────────────────
-
-    #[test]
-    fn test_parse_clean_json() {
-        let json = r#"{"preferences":["likes rust"],"avoidances":[],"expertise_signals":[],"coding_conventions":[],"verbosity":"concise","language_preference":"en-US"}"#;
-        let update = parse_synthesis_response(json).unwrap();
-        assert_eq!(update.preferences, vec!["likes rust"]);
-        assert!(update.avoidances.is_empty());
-        assert_eq!(update.verbosity, Verbosity::Concise);
-        assert_eq!(update.language_preference, "en-US");
-    }
-
-    #[test]
-    fn test_parse_json_in_code_block() {
-        let text = "Some preamble text\n```json\n{\"preferences\":[\"prefers async\"],\"avoidances\":[],\"expertise_signals\":[],\"coding_conventions\":[],\"verbosity\":\"normal\",\"language_preference\":\"\"}\n```\nMore text";
-        let update = parse_synthesis_response(text).unwrap();
-        assert_eq!(update.preferences, vec!["prefers async"]);
-    }
-
-    #[test]
-    fn test_parse_bare_json_with_surrounding_text() {
-        let text = "Here's the profile: {\"preferences\":[\"test\"],\"avoidances\":[],\"expertise_signals\":[],\"coding_conventions\":[],\"verbosity\":\"detailed\",\"language_preference\":\"\"} done.";
-        let update = parse_synthesis_response(text).unwrap();
-        assert_eq!(update.preferences, vec!["test"]);
-        assert_eq!(update.verbosity, Verbosity::Detailed);
-    }
-
-    #[test]
-    fn test_parse_malformed_returns_none() {
-        assert!(parse_synthesis_response("not json at all").is_none());
-        assert!(parse_synthesis_response("").is_none());
-    }
-
-    #[test]
-    fn test_parse_partial_json_uses_defaults() {
-        // Missing fields should get defaults.
-        let json = r#"{"preferences":["one"]}"#;
-        let update = parse_synthesis_response(json).unwrap();
-        assert_eq!(update.preferences, vec!["one"]);
-        assert!(update.avoidances.is_empty());
-        assert!(update.expertise_signals.is_empty());
-        assert_eq!(update.verbosity, Verbosity::Normal); // default
     }
 }
