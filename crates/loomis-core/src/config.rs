@@ -39,6 +39,8 @@ pub struct CoreConfig {
     pub workspace_root: PathBuf,
     pub model: String,
     pub flash_model: String,
+    /// Generate a title from the first confirmed prompt using one extra Flash call.
+    pub auto_title: bool,
     /// Explicit sandbox policy. `None` → load `<ws>/.loomis/config.toml`
     /// with safe defaults if the file is missing.
     pub sandbox: Option<SandboxConfig>,
@@ -58,6 +60,7 @@ impl CoreConfig {
             workspace_root: workspace_root.into(),
             model: DEFAULT_MODEL.into(),
             flash_model: DEFAULT_FLASH_MODEL.into(),
+            auto_title: true,
             sandbox: None,
             sessions_dir: ".loomis/threads".into(),
             resume: None,
@@ -79,6 +82,12 @@ impl CoreConfig {
 
     pub fn flash_model(mut self, model: impl Into<String>) -> Self {
         self.flash_model = model.into();
+        self
+    }
+
+    /// Disable automatic titles when the frontend manages its own session names.
+    pub fn auto_title(mut self, enabled: bool) -> Self {
+        self.auto_title = enabled;
         self
     }
 

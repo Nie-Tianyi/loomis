@@ -271,7 +271,14 @@ pub(crate) async fn assemble(
         Box::new(approval_hook),
     ];
 
-    let context = EngineContext::from_session(client, session, registry, model)
+    let titles = config
+        .auto_title
+        .then(|| sessions.configure_titles(client.clone(), flash_model));
+    let mut builder = EngineContext::from_session(client, session, registry, model);
+    if let Some(observer) = titles {
+        builder = builder.observer(observer);
+    }
+    let context = builder
         .response_router(response_router.clone())
         .cancellation(sessions.stop.subscribe())
         .hooks(hooks)

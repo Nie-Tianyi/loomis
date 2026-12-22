@@ -19,6 +19,13 @@ async fn exchange(
     status: &str,
     body: String,
 ) -> Result<Value, std::io::Error> {
+    let (mut socket, request) = read_request(listener).await?;
+    respond(&mut socket, status, body).await?;
+    Ok(request)
+}
+
+/// Split receipt and reply so concurrent calls can finish in either order.
+async fn read_request(listener: &TcpListener) -> std::io::Result<(tokio::net::TcpStream, Value)> {
     let (mut socket, _) = listener.accept().await?;
     let mut reader = BufReader::new(&mut socket);
     let mut length = None;
@@ -36,6 +43,15 @@ async fn exchange(
     }
     let mut request = vec![0; length.ok_or(std::io::ErrorKind::InvalidData)?];
     reader.read_exact(&mut request).await?;
+    Ok((socket, serde_json::from_slice(&request)?))
+}
+
+/// Return a single response using the wire format selected by the fixture.
+async fn respond(
+    socket: &mut tokio::net::TcpStream,
+    status: &str,
+    body: String,
+) -> std::io::Result<()> {
     let mime = if body.starts_with("data:") {
         "text/event-stream"
     } else {
@@ -46,7 +62,7 @@ async fn exchange(
         body.len()
     );
     socket.write_all(frame.as_bytes()).await?;
-    Ok(serde_json::from_slice(&request)?)
+    Ok(())
 }
 
 /// Exceed the production retention window. The first group includes a policy
@@ -101,7 +117,7 @@ async fn done(events: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Result<(), St
 /// Execute one turn and compare all serialized requests with their replay prefixes.
 async fn turn(root: &Path, existing: Option<String>) -> Result<String, Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let mut config = CoreConfig::new("fixture", root);
+    let mut config = CoreConfig::new("fixture", root).auto_title(false);
     config.test_endpoint = Some(format!("http://{}", listener.local_addr()?));
     let resumed = existing.is_some();
     if let Some(id) = &existing {
@@ -288,7 +304,7 @@ async fn concurrent_question_and_plan_approval_keep_distinct_replies()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let mut config = CoreConfig::new("fixture", root.path());
+    let mut config = CoreConfig::new("fixture", root.path()).auto_title(false);
     config.test_endpoint = Some(format!("http://{}", listener.local_addr()?));
     let runtime = Runtime::build(config).await?;
     let mut events = runtime.spawn();
@@ -387,7 +403,7 @@ async fn pending_intervention_drains_on_cancel_switch_and_exit()
         let root = tempfile::tempdir()?;
         std::fs::write(root.path().join("fixture.txt"), "original-body")?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let mut config = CoreConfig::new("fixture", root.path());
+        let mut config = CoreConfig::new("fixture", root.path()).auto_title(false);
         config.test_endpoint = Some(format!("http://{}", listener.local_addr()?));
         let runtime = Runtime::build(config).await?;
         let mut events = runtime.spawn();
@@ -545,7 +561,7 @@ async fn shell_output_precedes_prompt_once_without_tool_history()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let mut config = CoreConfig::new("fixture", root.path());
+    let mut config = CoreConfig::new("fixture", root.path()).auto_title(false);
     config.test_endpoint = Some(format!("http://{}", listener.local_addr()?));
     let runtime = Runtime::build(config).await?;
     let mut events = runtime.spawn();
@@ -596,5 +612,119 @@ async fn shell_output_precedes_prompt_once_without_tool_history()
             .count(),
         2
     );
+    Ok(())
+}
+
+/// Accept the two requests in either order. Hold the Flash response until
+/// the primary turn completes to prove the driver does not block on naming.
+#[tokio::test]
+async fn first_prompt_names_only_its_original_untitled_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    for scenario in ["success", "manual", "switch", "failure"] {
+        let root = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut config = CoreConfig::new("fixture", root.path()).flash_model("title-model");
+        config.test_endpoint = Some(format!("http://{}", listener.local_addr()?));
+        let runtime = Runtime::build(config).await?;
+        let mut events = runtime.spawn();
+        let original = super::tests::opened(&runtime).await;
+        runtime.run_agent("Explain Rust ownership".into());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut title_socket = None;
+            for _ in 0..2 {
+                let (mut socket, request) = read_request(&listener).await?;
+                if request["model"] == "title-model" {
+                    assert_eq!(request["thinking"]["type"], "disabled");
+                    assert_eq!(request["max_tokens"], 96);
+                    assert_eq!(request["messages"].as_array().map(Vec::len), Some(2));
+                    assert_eq!(request["messages"][1]["content"], "Explain Rust ownership");
+                    assert!(request["tools"].is_null());
+                    title_socket = Some(socket);
+                } else {
+                    respond(
+                        &mut socket,
+                        "200 OK",
+                        response(json!({"content":"done"}), "stop", false),
+                    )
+                    .await?;
+                }
+            }
+            done(&mut events).await?;
+            let mut socket = title_socket.ok_or("missing Flash request")?;
+            match scenario {
+                "manual" => {
+                    runtime.send(RuntimeCommand::SaveSession(Some("Manual".into())));
+                    assert!(matches!(
+                        super::tests::receive(&runtime).await,
+                        SessionNotice::Saved(_)
+                    ));
+                }
+                "switch" => {
+                    runtime.clear_conversation();
+                    assert_ne!(super::tests::opened(&runtime).await, original);
+                }
+                _ => {}
+            }
+            let reply = response(
+                json!({"role":"assistant","content":"Rust ownership"}),
+                "stop",
+                true,
+            );
+            // A cancelled request may already have closed the loopback connection.
+            let sent = if scenario == "failure" {
+                respond(&mut socket, "400 Bad Request", "{}".into()).await
+            } else {
+                respond(&mut socket, "200 OK", reply).await
+            };
+            if matches!(scenario, "success" | "failure") {
+                sent?;
+            }
+            if scenario == "success" {
+                while runtime
+                    .inner
+                    .sessions
+                    .store
+                    .metadata(original.parse()?)
+                    .await?
+                    .title
+                    .is_none()
+                {
+                    tokio::task::yield_now().await;
+                }
+            }
+            if scenario == "switch" {
+                runtime.send(RuntimeCommand::ListSessions);
+                let SessionNotice::Listed(rows) = super::tests::receive(&runtime).await else {
+                    return Err("missing session list".into());
+                };
+                assert!(rows.iter().all(|(_, title)| title.is_none()));
+                runtime.send(RuntimeCommand::OpenSession(original.clone()));
+                assert_eq!(super::tests::opened(&runtime).await, original);
+            }
+            // A second turn must still succeed and never trigger another title request.
+            runtime.run_agent("Continue".into());
+            let request = exchange(
+                &listener,
+                "200 OK",
+                response(json!({"content":"done"}), "stop", false),
+            )
+            .await?;
+            assert_eq!(request["model"], crate::config::DEFAULT_MODEL);
+            done(&mut events).await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await??;
+        runtime.shutdown_and_wait().await?;
+        let store = JsonlStore::new(root.path().join(".loomis/threads"));
+        let expected = match scenario {
+            "success" => Some("Rust ownership"),
+            "manual" => Some("Manual"),
+            _ => None,
+        };
+        assert_eq!(
+            store.metadata(original.parse()?).await?.title.as_deref(),
+            expected
+        );
+    }
     Ok(())
 }

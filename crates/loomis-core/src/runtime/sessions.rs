@@ -8,6 +8,7 @@ mod actions;
 mod schedule;
 #[cfg(test)]
 mod tests;
+mod title;
 mod transition;
 
 use super::*;
@@ -46,6 +47,8 @@ pub(crate) struct Sessions {
     pub(crate) startup_diagnostics: Vec<String>,
     /// Fresh workspace instructions for /new, independent of startup restore.
     pub(crate) initial: Vec<agent_oxide::Message>,
+    /// Optional observer registered only on the parent agent.
+    auto_title: Option<Arc<title::AutoTitle>>,
     /// Session namespace selected by configuration.
     store: Arc<JsonlStore>,
     /// Set before waiting for the old run, reset only after it drains.
@@ -62,6 +65,7 @@ impl Sessions {
     pub(super) fn new(directory: PathBuf) -> Self {
         let (replies, notices) = mpsc::unbounded_channel();
         Self {
+            auto_title: None,
             store: Arc::new(JsonlStore::new(directory)),
             initial: Vec::new(),
             startup_diagnostics: Vec::new(),
@@ -82,6 +86,32 @@ impl Sessions {
             Some(id) => Session::open(self.store.clone(), id).await,
             None => Session::create_with_messages(self.store.clone(), self.initial.clone()).await,
         }
+    }
+
+    /// Share the same client and model configuration as the main agent's Flash hooks.
+    pub(crate) fn configure_titles(
+        &mut self,
+        client: DeepSeekClient,
+        model: &str,
+    ) -> Arc<dyn agent_oxide::events::EventObserver> {
+        let observer = Arc::new(title::AutoTitle::new(client, model.to_owned()));
+        self.auto_title = Some(observer.clone());
+        observer
+    }
+
+    /// A creation-only log is eligible even if reopened before its first turn.
+    /// Cleared conversations retain their history and must not be retitled.
+    async fn pending_title(&self, id: &SessionId) -> title::PendingTitle {
+        if let Some(observer) = &self.auto_title {
+            match self.store.metadata(id.clone()).await {
+                Ok(meta) if meta.title.is_none() && meta.last_sequence.0.get() == 1 => {
+                    return observer.listen(id.clone());
+                }
+                Ok(_) => {}
+                Err(_) => tracing::warn!(session = id.as_str(), "Cannot check title eligibility"),
+            }
+        }
+        Box::pin(std::future::pending())
     }
 
     /// Poll once without touching the store.
@@ -179,7 +209,28 @@ async fn process_commands(
     for message in &sessions.startup_diagnostics {
         sessions.notify(SessionNotice::StartupDiagnostic(message.clone()));
     }
-    while let Some(command) = schedule.next(inner, &mut commands).await? {
+    let mut pending_title = sessions.pending_title(agent.session_id()).await;
+    loop {
+        // Keep the same scheduler future alive if the title wins. Dropping a drain
+        // midway could abandon an active run with the approval router suspended.
+        let command = {
+            let next = schedule.next(inner, &mut commands);
+            tokio::pin!(next);
+            tokio::select! {
+                command = &mut next => command?,
+                generated = &mut pending_title => {
+                    pending_title = Box::pin(std::future::pending());
+                    if let Some(title) = generated
+                        && let Err(error) = save(agent, Some(title)).await
+                    {
+                        sessions.notify(SessionNotice::Error(error));
+                    }
+                    next.await?
+                }
+            }
+        };
+        let Some(command) = command else { break };
+        let previous = agent.session_id().clone();
         match command {
             RuntimeCommand::RunAgent(input) => schedule.start(inner, agent.clone(), input),
             RuntimeCommand::InterventionResponse {
@@ -200,7 +251,14 @@ async fn process_commands(
                 }
             }
             RuntimeCommand::ListSessions => sessions.reply(sessions.list().await),
-            RuntimeCommand::SaveSession(title) => sessions.reply(save(agent, title).await),
+            RuntimeCommand::SaveSession(title) => {
+                let rename = title.is_some();
+                let result = save(agent, title).await;
+                if rename && result.is_ok() {
+                    pending_title = Box::pin(std::future::pending());
+                }
+                sessions.reply(result);
+            }
             RuntimeCommand::ClearContext => transition::clear(inner, idle(agent)?).await?,
             RuntimeCommand::ClearConversation => {
                 transition::switch(inner, idle(agent)?, None).await?
@@ -208,6 +266,9 @@ async fn process_commands(
             RuntimeCommand::OpenSession(id) => {
                 transition::switch(inner, idle(agent)?, Some(id)).await?
             }
+        }
+        if agent.session_id() != &previous {
+            pending_title = sessions.pending_title(agent.session_id()).await;
         }
     }
     Ok(())
