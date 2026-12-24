@@ -28,8 +28,11 @@ impl SavedTools {
             .iter()
             .filter(|m| m.role == Role::System)
         {
-            plan |= msg.content.starts_with(crate::hooks::PLAN_MODE_MARKER);
-            if let Some(json) = msg.content.strip_prefix(crate::tools::TODO_MARKER) {
+            let Some(text) = msg.content.as_text() else {
+                continue;
+            };
+            plan |= text.starts_with(crate::hooks::PLAN_MODE_MARKER);
+            if let Some(json) = text.strip_prefix(crate::tools::TODO_MARKER) {
                 todos = serde_json::from_str(json.trim())
                     .map_err(|e| format!("Invalid saved todo list: {e}"))?;
             }

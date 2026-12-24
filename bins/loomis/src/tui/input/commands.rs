@@ -75,7 +75,7 @@ impl App {
                         .into(),
                     timestamp: ChatMessage::now_timestamp(),
                 });
-                Some(RuntimeCommand::RunAgent(prompt))
+                Some(RuntimeCommand::RunAgent(prompt.into()))
             }
             "/help" => {
                 self.show_notice(help_text());
@@ -86,7 +86,7 @@ impl App {
     }
 
     /// Append local feedback without adding it to model context.
-    fn show_notice(&mut self, content: String) {
+    pub(super) fn show_notice(&mut self, content: String) {
         self.messages.push(ChatMessage::System {
             content,
             timestamp: ChatMessage::now_timestamp(),
@@ -171,6 +171,7 @@ fn help_text() -> String {
         "  /new           — start a new conversation",
         "  /clear         — clear context, retaining session history",
         "  /rename <title> — change the display title",
+        "  /image <path|URL|clipboard>   Attach an image, then Enter to send",
         "  /init [text]   — initialize or update project rules (LOOMIS.md);",
         "                    text = extra instruction for the init agent",
         "  /plan [text]   — toggle plan mode (read-only research & planning);",

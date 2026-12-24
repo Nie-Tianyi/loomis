@@ -195,6 +195,11 @@ pub static SLASH_COMMANDS: &[CommandInfo] = &[
         desc: "Change this session's display title",
     },
     CommandInfo {
+        name: "image",
+        usage: "/image <path|URL|clipboard>",
+        desc: "Attach an image to the draft (deepseek-flash)",
+    },
+    CommandInfo {
         name: "init",
         usage: "/init [text]",
         desc: "Initialize project rules (LOOMIS.md); text = extra instruction",

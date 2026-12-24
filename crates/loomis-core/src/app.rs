@@ -9,10 +9,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
+mod vision;
 use agent_oxide::deepseek::DeepSeekClient;
 use agent_oxide::engine::{Agent, EngineContext};
 use agent_oxide::memory::{PendingHints, SharedMemory};
 use agent_oxide::observability::RunMetrics;
+pub(crate) use vision::ConversationClient;
 
 use agent_oxide::skills::SkillRegistry;
 use agent_oxide::subagent::SubagentTool;
@@ -37,7 +39,7 @@ use agent_oxide::engine::AgentEvent;
 /// Product of [`assemble`] — everything the runtime driver needs.
 pub(crate) struct AgentKit {
     /// Engine transferred to the session driver at startup.
-    pub agent: Agent<DeepSeekClient>,
+    pub agent: Agent<ConversationClient>,
     /// Live snapshot handle retained across context switches.
     pub memory: SharedMemory,
     /// Registered parent and child tool names for the frontend.
@@ -274,7 +276,8 @@ pub(crate) async fn assemble(
     let titles = config
         .auto_title
         .then(|| sessions.configure_titles(client.clone(), flash_model));
-    let mut builder = EngineContext::from_session(client, session, registry, model);
+    let mut builder =
+        EngineContext::from_session(ConversationClient(client), session, registry, model);
     if let Some(observer) = titles {
         builder = builder.observer(observer);
     }

@@ -9,27 +9,18 @@
 //! 2. A compact placeholder like `[Pasted text #1 +11 lines]` is inserted
 //!    into the input buffer at the cursor — the user can keep typing around
 //!    it, and Backspace removes it atomically.
-//! 3. On submit, [`PasteStore::expand_all`] swaps every placeholder back to
-//!    its real content, producing **one** user message.
-//!
-//! ## Extending to images / PDFs / files
-//!
-//! [`PastedContent`] is the single extension point. Adding
-//! `Image { media_type, data }` or `File { path, media_type }` variants only
-//! requires extending [`PastedBlock::placeholder`] (the label shown inline)
-//! and [`PastedBlock::expand`] (what is sent to the model); every call site
-//! — input rendering, Backspace, submit expansion — works unchanged.
+//! 3. [`PasteStore::expand_prompt`] reads placeholders in draft order. Image
+//!    bytes stay out of text history, local commands and the visible transcript.
+use loomis_core::{ContentBlock, Image, MessageContent};
 
 // ── PastedContent ────────────────────────────────────────────────────────────────
 
 /// The payload of one paste operation.
-///
-/// Only text is supported today (terminals deliver clipboard text via
-/// bracketed paste). Binary payloads (screenshots, dropped PDFs) will arrive
-/// through different channels — clipboard image reads, drag-and-drop file
-/// paths — and become new variants here.
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PastedContent {
+    /// A validated clipboard, local or remote attachment.
+    Image(Image),
     /// Plain text pasted from the clipboard.
     Text {
         /// The pasted text, newlines already normalized to `\n`.
@@ -60,6 +51,7 @@ impl PastedBlock {
     /// stays short: `[Pasted text #2]`.
     pub fn placeholder(&self) -> String {
         match &self.content {
+            PastedContent::Image(_) => format!("[Image #{}]", self.id),
             PastedContent::Text { line_count, .. } => {
                 if *line_count > 1 {
                     format!("[Pasted text #{} +{} lines]", self.id, line_count)
@@ -67,13 +59,6 @@ impl PastedBlock {
                     format!("[Pasted text #{}]", self.id)
                 }
             }
-        }
-    }
-
-    /// Returns the real content this placeholder expands to on submit.
-    pub fn expand(&self) -> &str {
-        match &self.content {
-            PastedContent::Text { text, .. } => text,
         }
     }
 }
@@ -93,6 +78,58 @@ pub struct PasteStore {
 }
 
 impl PasteStore {
+    /// Stage a validated image using the same atomic deletion rules as text.
+    pub fn add_image(&mut self, image: Image) -> String {
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        let block = PastedBlock {
+            id,
+            content: PastedContent::Image(image),
+        };
+        let label = block.placeholder();
+        self.blocks.push(block);
+        label
+    }
+
+    /// Expand only placeholders present in the original input, so pasted text
+    /// cannot recursively reference a private image. Preserve edited order.
+    pub fn expand_prompt(&self, mut draft: &str) -> MessageContent {
+        let labels: Vec<_> = self
+            .blocks
+            .iter()
+            .map(|block| (block.placeholder(), &block.content))
+            .collect();
+        let mut blocks = Vec::new();
+        let mut text = String::new();
+        while let Some((offset, label, content)) = labels
+            .iter()
+            .filter_map(|(label, content)| {
+                draft.find(label).map(|offset| (offset, label, *content))
+            })
+            .min_by_key(|entry| entry.0)
+        {
+            text.push_str(&draft[..offset]);
+            match content {
+                PastedContent::Text { text: pasted, .. } => text.push_str(pasted),
+                PastedContent::Image(image) => {
+                    if !text.is_empty() {
+                        blocks.push(ContentBlock::text(std::mem::take(&mut text)));
+                    }
+                    blocks.push(ContentBlock::image(image.clone()));
+                }
+            }
+            draft = &draft[offset + label.len()..];
+        }
+        text.push_str(draft);
+        if blocks.is_empty() {
+            return MessageContent::Text(text);
+        }
+        if !text.is_empty() {
+            blocks.push(ContentBlock::text(text));
+        }
+        MessageContent::Blocks(blocks)
+    }
+
     /// Registers a multi-line paste and returns the placeholder to insert
     /// into the input buffer.
     ///
@@ -111,20 +148,6 @@ impl PasteStore {
         let placeholder = block.placeholder();
         self.blocks.push(block);
         placeholder
-    }
-
-    /// Replaces every registered placeholder found in `text` with its real
-    /// content.
-    ///
-    /// Placeholders with no matching block — e.g. the user literally typed
-    /// `[Pasted text #1]` by hand — are left untouched, so collisions with
-    /// user-typed text are harmless.
-    pub fn expand_all(&self, text: &str) -> String {
-        let mut expanded = text.to_string();
-        for block in &self.blocks {
-            expanded = expanded.replace(&block.placeholder(), block.expand());
-        }
-        expanded
     }
 
     /// Returns the registered placeholder that `text` ends with, if any.
@@ -216,7 +239,7 @@ mod tests {
         let placeholder = store.add_text("line one\nline two".to_string());
         let input = format!("please review:\n{placeholder}\nthanks");
         assert_eq!(
-            store.expand_all(&input),
+            store.expand_prompt(&input),
             "please review:\nline one\nline two\nthanks"
         );
     }
@@ -227,7 +250,7 @@ mod tests {
         let first = store.add_text("1\n2".to_string());
         let second = store.add_text("a\nb\nc".to_string());
         let input = format!("{first} then {second}");
-        assert_eq!(store.expand_all(&input), "1\n2 then a\nb\nc");
+        assert_eq!(store.expand_prompt(&input), "1\n2 then a\nb\nc");
     }
 
     #[test]
@@ -236,7 +259,7 @@ mod tests {
         // The user typed the placeholder text by hand; no block is
         // registered, so the text must pass through unchanged.
         let typed = "literal [Pasted text #1 +9 lines] typed by hand";
-        assert_eq!(store.expand_all(typed), typed);
+        assert_eq!(store.expand_prompt(typed), typed);
     }
 
     #[test]

@@ -9,10 +9,41 @@ impl App {
     pub(super) fn submit_draft(&mut self) -> Option<RuntimeCommand> {
         self.slash_completion = None;
         self.slash_dismissed = false;
+        if self.stage_image_command() {
+            return None;
+        }
+        let prompt = self.paste_store.expand_prompt(self.input.trim());
+        if let Some(blocks) = prompt.as_blocks() {
+            // Leave space for JSON framing and escaped text in the 16 MiB store.
+            if prompt.byte_len() > 15 * 1024 * 1024
+                || blocks
+                    .iter()
+                    .filter(|b| matches!(b, loomis_core::ContentBlock::Image(_)))
+                    .count()
+                    > 600
+            {
+                self.show_notice(
+                    "Draft exceeds 15 MiB or 600 images. Remove images or use URLs.".into(),
+                );
+                return None;
+            }
+            self.input.clear();
+            self.input_cursor = 0;
+            self.paste_store.clear();
+            self.history_index = None;
+            self.draft_input.clear();
+            // Image drafts are always ordinary user input, never shell or slash commands.
+            if self.streaming {
+                self.show_user_message(prompt.text_preview().into_owned());
+                self.runtime.inject_hint(prompt);
+                return None;
+            }
+            return Some(self.start_prompt(prompt));
+        }
         self.input_cursor = 0;
         let draft = std::mem::take(&mut self.input);
         let raw = draft.trim();
-        let expanded = self.paste_store.expand_all(raw);
+        let expanded = prompt.text_preview().into_owned();
         self.paste_store.clear();
         if expanded.trim().is_empty() {
             return None;
@@ -29,7 +60,7 @@ impl App {
         }
         if self.streaming {
             // The driver inserts hints only after pending tool results.
-            self.runtime.inject_hint(expanded.clone());
+            self.runtime.inject_hint(expanded.clone().into());
             self.show_user_message(expanded);
             return None;
         }
@@ -50,8 +81,12 @@ impl App {
     }
 
     /// Start a retryable prompt without modifying history or the current draft.
-    pub(super) fn start_prompt(&mut self, prompt: String) -> RuntimeCommand {
-        self.show_user_message(prompt.clone());
+    pub(super) fn start_prompt(
+        &mut self,
+        prompt: impl Into<loomis_core::MessageContent>,
+    ) -> RuntimeCommand {
+        let prompt = prompt.into();
+        self.show_user_message(prompt.text_preview().into_owned());
         self.streaming = true;
         self.last_submitted_input = Some(prompt.clone());
         RuntimeCommand::RunAgent(prompt)

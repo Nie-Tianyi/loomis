@@ -20,6 +20,15 @@ This file provides guidance to Codex (claude.ai/code) when working with code in 
 > then get published and the version bumped here; `AGENT_OXIDE.md` there is
 > the library counterpart of this file.
 
+## Image input
+
+Use the sibling agent_oxide checkout with MessageContent and structured
+PendingHints::push. Only loomis-core imports agent_oxide. Stage screenshots
+and explicit /image arguments in the TUI paste store. Keep binary sources
+out of text history, previews, profile synthesis and titles. The conversation
+client selects deepseek-flash while the outgoing history contains images.
+JSONL retains sources in plaintext.
+
 ## JSONL sessions
 
 Keep command dispatch in `runtime/sessions.rs`. The scheduler in

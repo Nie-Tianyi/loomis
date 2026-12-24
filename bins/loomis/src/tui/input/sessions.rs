@@ -142,7 +142,7 @@ impl App {
                 }
                 Role::User => {
                     self.messages.push(ChatMessage::User {
-                        content: msg.content.clone(),
+                        content: msg.content.text_preview().into_owned(),
                         timestamp: ts.clone(),
                     });
                 }
@@ -153,13 +153,13 @@ impl App {
                             .iter()
                             .map(|tc| format!("[Tool: {} (id: {})]", tc.function.name, tc.id))
                             .collect();
-                        if msg.content.is_empty() {
+                        if msg.content.text_preview().is_empty() {
                             tc_list.join("\n")
                         } else {
-                            format!("{}\n\n{}", msg.content, tc_list.join("\n"))
+                            format!("{}\n\n{}", msg.content.text_preview(), tc_list.join("\n"))
                         }
                     } else {
-                        msg.content.clone()
+                        msg.content.text_preview().into_owned()
                     };
                     self.messages.push(ChatMessage::Assistant {
                         status: AssistantStatus::Completed,
@@ -168,7 +168,7 @@ impl App {
                     });
                 }
                 Role::Tool => {
-                    let preview = truncate_for_display(&msg.content, 500);
+                    let preview = truncate_for_display(&msg.content.text_preview(), 500);
                     let id = msg.tool_call_id.as_deref().unwrap_or("?");
                     self.messages.push(ChatMessage::System {
                         content: format!("[Tool result: {id}]\n{preview}"),

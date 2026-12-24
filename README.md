@@ -54,7 +54,7 @@ Loomis 有工具，它不只是聊天——它真的能干活。
 - [Rust](https://www.rust-lang.org/tools/install) 工具链
 - [DeepSeek API](https://platform.deepseek.com/) 密钥
 
-当前开发版使用了 `agent_oxide` 的 `ToolContext` 和 `HookContext::generate` 接口。请把包含这两个接口的框架源码放在 Loomis 的同级目录 `../agent_oxide`。在 Loomis 的 `.cargo/config.toml` 中加入以下配置，已有同名配置时直接复用。
+当前开发版需要支持 `MessageContent` 和图文 `PendingHints::push` 的 `agent_oxide`。请把对应的框架源码放在 Loomis 的同级目录 `../agent_oxide`。在 Loomis 的 `.cargo/config.toml` 中加入以下配置，已有同名配置时直接复用。
 
 ```toml
 [patch.crates-io]
@@ -93,6 +93,20 @@ cargo run -p loomis --release
 | `PgUp` / `PgDown` | 上下滚动对话 |
 | `↑` / `↓` | 浏览历史消息 |
 | `←` / `→` / `Home` / `End` | 移动光标 |
+
+### 发送图片
+
+截图后按 `Ctrl+V`。如果终端拦截粘贴键，输入 `/image clipboard` 并回车。
+也可以输入 `/image "screenshots/login page.png"` 或 `/image https://example.org/chart.png`。
+相对路径以工作区为准，支持 JPEG、PNG、GIF 和 WebP。
+
+看到 `[Image #1]` 后继续输入问题，按 Enter 发送。可多次粘贴，或在新行输入另一个 `/image` 命令。
+在占位符后按退格键移除附件。Ctrl+R 可重试上次完整请求。图文消息不进入上下键文字历史。
+
+有效上下文里有图片时，主对话自动使用 `deepseek-flash`，包括后续追问。
+清空图片上下文后恢复配置的主模型。标题和画像只使用文字预览。
+本地图片或截图编码后的 PNG 每张限 11 MiB，图文草稿限 15 MiB（含 Base64），以预留 JSONL 记录空间。
+图片和链接会明文保存在本地会话文件中，远程链接由服务端读取。
 
 ### 直接在终端跑命令
 

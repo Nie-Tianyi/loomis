@@ -13,6 +13,51 @@ use tokio::{
     net::TcpListener,
 };
 
+/// Verify actual JSON and cold replay without sending data to a remote provider.
+#[tokio::test]
+async fn resumed_image_turn_keeps_flash_and_the_original_blocks()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{ContentBlock, Image, MessageContent};
+    let root = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut previous = None;
+    let initial = MessageContent::blocks(vec![
+        ContentBlock::text("inspect"),
+        ContentBlock::image(Image::from_bytes(b"GIF89a")?),
+    ])?;
+    for input in [initial, MessageContent::from("details?")] {
+        let mut config = CoreConfig::new("fixture", root.path())
+            .auto_title(false)
+            .model("text-only");
+        config.test_endpoint = Some(format!("http://{}", listener.local_addr()?));
+        if let Some(id) = previous.take() {
+            config = config.resume(id);
+        }
+        let runtime = Runtime::build(config).await?;
+        let mut events = runtime.spawn();
+        previous = Some(super::tests::opened(&runtime).await);
+        runtime.run_agent(input);
+        let reply = response(json!({"content":"done"}), "stop", false);
+        let (completed, request) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(done(&mut events), exchange(&listener, "200 OK", reply))
+        })
+        .await?;
+        completed?;
+        let request = request?;
+        assert_eq!(request["model"], "deepseek-flash");
+        let first = request["messages"]
+            .as_array()
+            .and_then(|messages| messages.iter().find(|m| m["role"] == "user"))
+            .ok_or("missing user")?;
+        assert_eq!(
+            first["content"],
+            json!([{"type":"text","text":"inspect"},{"type":"image_url","image_url":{"url":"data:image/gif;base64,R0lGODlh"}}])
+        );
+        runtime.shutdown_and_wait().await?;
+    }
+    Ok(())
+}
+
 /// A bounded local HTTP exchange. Closing each connection avoids keepalive state.
 async fn exchange(
     listener: &TcpListener,
@@ -237,7 +282,13 @@ async fn turn(root: &Path, existing: Option<String>) -> Result<String, Box<dyn s
                 status: ToolStatus::Succeeded,
                 ..
             } => {
-                assert!(message.body.content.contains("original-body"));
+                assert!(
+                    message
+                        .body
+                        .content
+                        .text_preview()
+                        .contains("original-body")
+                );
                 originals += 1;
             }
             EventKind::ContextEdited(patch) if patch.origin().ends_with("_compact") => {
@@ -494,7 +545,7 @@ async fn failed_commit_reaches_ui_and_shutdown() -> Result<(), Box<dyn std::erro
     let runtime = Runtime::build(CoreConfig::new("unused", root.path())).await?;
     let mut events = runtime.spawn();
     let id = super::tests::opened(&runtime).await;
-    runtime.run_agent("x".repeat(agent_oxide::jsonl::MAX_FRAME));
+    runtime.run_agent("x".repeat(agent_oxide::jsonl::MAX_FRAME).into());
     let mut failed = false;
     while let Some(event) = tokio::time::timeout(Duration::from_secs(15), events.recv()).await? {
         match event {
@@ -543,7 +594,7 @@ async fn shutdown_drains_the_original_user_command() -> Result<(), Box<dyn std::
             .messages()
             .iter()
             .any(|message| message.role == Role::Tool
-                && message.content.contains("final-user-output"))
+                && message.content.text_preview().contains("final-user-output"))
     );
     assert_eq!(
         history
@@ -608,7 +659,11 @@ async fn shell_output_precedes_prompt_once_without_tool_history()
             .restore_memory()?
             .messages()
             .iter()
-            .filter(|m| m.role == Role::User && m.content.starts_with("[Local shell]"))
+            .filter(|m| m.role == Role::User
+                && m.content
+                    .as_text()
+                    .unwrap_or_default()
+                    .starts_with("[Local shell]"))
             .count(),
         2
     );

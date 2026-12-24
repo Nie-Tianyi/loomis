@@ -93,12 +93,15 @@ mod tests {
         crate::hooks::edit(&hook, &mut memory).await;
 
         let mem = &memory;
-        let todo_msg = mem
-            .messages()
-            .iter()
-            .find(|m| m.role == Role::System && m.content.starts_with(TODO_MARKER));
+        let todo_msg = mem.messages().iter().find(|m| {
+            m.role == Role::System
+                && m.content
+                    .as_text()
+                    .unwrap_or_default()
+                    .starts_with(TODO_MARKER)
+        });
         assert!(todo_msg.is_some(), "expected [TODO] System message");
-        let content = &todo_msg.unwrap().content;
+        let content = &todo_msg.unwrap().content.text_preview();
         assert!(content.contains("Task 1"));
         assert!(content.contains("Task 2"));
     }
@@ -124,7 +127,13 @@ mod tests {
         let todo_count = mem
             .messages()
             .iter()
-            .filter(|m| m.role == Role::System && m.content.starts_with(TODO_MARKER))
+            .filter(|m| {
+                m.role == Role::System
+                    && m.content
+                        .as_text()
+                        .unwrap_or_default()
+                        .starts_with(TODO_MARKER)
+            })
             .count();
         assert_eq!(
             todo_count, 0,
@@ -153,7 +162,13 @@ mod tests {
         let todo_count = mem
             .messages()
             .iter()
-            .filter(|m| m.role == Role::System && m.content.starts_with(TODO_MARKER))
+            .filter(|m| {
+                m.role == Role::System
+                    && m.content
+                        .as_text()
+                        .unwrap_or_default()
+                        .starts_with(TODO_MARKER)
+            })
             .count();
         assert_eq!(
             todo_count, 1,
@@ -163,17 +178,23 @@ mod tests {
         let todo_msg = mem
             .messages()
             .iter()
-            .find(|m| m.role == Role::System && m.content.starts_with(TODO_MARKER))
+            .find(|m| {
+                m.role == Role::System
+                    && m.content
+                        .as_text()
+                        .unwrap_or_default()
+                        .starts_with(TODO_MARKER)
+            })
             .unwrap();
         assert!(
-            todo_msg.content.contains("Task 1"),
+            todo_msg.content.text_preview().contains("Task 1"),
             "should contain new content, got: {}",
-            todo_msg.content
+            todo_msg.content.text_preview()
         );
         assert!(
-            !todo_msg.content.contains("old task"),
+            !todo_msg.content.text_preview().contains("old task"),
             "should NOT contain old content, got: {}",
-            todo_msg.content
+            todo_msg.content.text_preview()
         );
     }
 
@@ -196,7 +217,12 @@ mod tests {
         let todo_idx = mem
             .messages()
             .iter()
-            .position(|m| m.content.starts_with(TODO_MARKER))
+            .position(|m| {
+                m.content
+                    .as_text()
+                    .unwrap_or_default()
+                    .starts_with(TODO_MARKER)
+            })
             .expect("[TODO] message should exist");
         assert!(
             todo_idx > 0,
@@ -273,13 +299,21 @@ mod tests {
             .iter()
             .position(|m| {
                 m.content
+                    .as_text()
+                    .unwrap_or_default()
                     .starts_with(agent_oxide::compact::COMPACT_SUMMARY_MARKER)
             })
             .expect("[COMPACT_SUMMARY] message should be preserved");
         let todo_pos = mem
             .messages()
             .iter()
-            .position(|m| m.role == Role::System && m.content.starts_with(TODO_MARKER))
+            .position(|m| {
+                m.role == Role::System
+                    && m.content
+                        .as_text()
+                        .unwrap_or_default()
+                        .starts_with(TODO_MARKER)
+            })
             .expect("[TODO] message should exist");
         let user_pos = mem
             .messages()

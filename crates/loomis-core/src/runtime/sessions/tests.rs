@@ -223,7 +223,11 @@ async fn switch_restores_skills_but_discards_unsent_shell_output() {
         restored
             .messages()
             .iter()
-            .filter(|m| m.content.starts_with(agent_oxide::skills::SKILL_MARKER))
+            .filter(|m| m
+                .content
+                .as_text()
+                .unwrap_or_default()
+                .starts_with(agent_oxide::skills::SKILL_MARKER))
             .count(),
         1
     );
@@ -231,7 +235,7 @@ async fn switch_restores_skills_but_discards_unsent_shell_output() {
         !restored
             .messages()
             .iter()
-            .any(|m| m.content.contains("recorded-output"))
+            .any(|m| m.content.text_preview().contains("recorded-output"))
     );
     assert!(ui.active_skills.read().unwrap().contains_key(&skill));
     runtime.send(RuntimeCommand::ClearContext);

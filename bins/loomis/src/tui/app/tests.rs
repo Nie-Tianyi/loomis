@@ -425,8 +425,8 @@ fn test_slash_init_with_text_appends_instruction() {
     let result = submit_via_enter(&mut app);
     match result {
         Some(RuntimeCommand::RunAgent(prompt)) => {
-            assert!(prompt.contains("INIT MODE"));
-            assert!(prompt.contains("记得带上日志"));
+            assert!(prompt.text_preview().contains("INIT MODE"));
+            assert!(prompt.text_preview().contains("记得带上日志"));
         }
         other => panic!("expected RunAgent, got {other:?}"),
     }
@@ -754,7 +754,12 @@ fn test_ctrl_r_retries_last_submission() {
     app.input_cursor = app.input.len();
     let result = submit_via_enter(&mut app);
     assert!(matches!(result, Some(RuntimeCommand::RunAgent(_))));
-    assert_eq!(app.last_submitted_input.as_deref(), Some("hello agent"));
+    assert_eq!(
+        app.last_submitted_input
+            .as_ref()
+            .and_then(loomis_core::MessageContent::as_text),
+        Some("hello agent")
+    );
 
     // Simulate the run ending (failed), then retry.
     app.streaming = false;
@@ -1290,7 +1295,7 @@ fn test_paste_normalizes_crlf() {
     app.handle_paste("a\r\nb");
     assert_eq!(app.input, "[Pasted text #1 +2 lines]");
     // The stored content must be '\n'-only.
-    let expanded = app.paste_store.expand_all(&app.input);
+    let expanded = app.paste_store.expand_prompt(&app.input);
     assert_eq!(expanded, "a\nb");
 }
 
@@ -1432,4 +1437,51 @@ fn pasted_command_prefixes_remain_prompt_text() {
 fn submit_via_enter(app: &mut App) -> Option<RuntimeCommand> {
     let key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     app.handle_key(key)
+}
+
+/// A staged URL must stay local until the next Enter and survive explicit retry.
+#[test]
+fn image_command_stages_then_submits_ordered_content_and_retries()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = make_app();
+    app.input = "/image https://example.org/chart?token=private".into();
+    app.input_cursor = app.input.len();
+    assert!(submit_via_enter(&mut app).is_none());
+    assert_eq!(app.input, "[Image #1]");
+    assert!(!app.streaming);
+    app.handle_paste("compare");
+    app.handle_paste("\n/image https://example.org/second");
+    // Multi-line text paste is opaque. It cannot trigger another local command.
+    let Some(RuntimeCommand::RunAgent(prompt)) = submit_via_enter(&mut app) else {
+        return Err("missing image prompt".into());
+    };
+    assert_eq!(
+        prompt.text_preview(),
+        "[Image]compare\n/image https://example.org/second"
+    );
+    assert!(!format!("{prompt:?}").contains("private"));
+    assert!(app.history.is_empty());
+    app.streaming = false;
+    let retry = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    assert!(matches!(retry,Some(RuntimeCommand::RunAgent(input)) if input==prompt));
+    Ok(())
+}
+
+/// Images queued during a run follow the same tool-safe boundary as text hints.
+#[test]
+fn streaming_images_keep_their_order_and_backspace_removes_a_whole_image()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = make_app();
+    app.streaming = true;
+    app.input = "/image https://example.org/one".into();
+    assert!(submit_via_enter(&mut app).is_none());
+    app.input.push_str("\n/image https://example.org/two");
+    assert!(submit_via_enter(&mut app).is_none());
+    app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(app.paste_store.len(), 1);
+    app.handle_paste("details");
+    assert!(submit_via_enter(&mut app).is_none());
+    let hints = app.runtime.ui().pending_hints.snapshot()?;
+    assert_eq!(hints[0].content.text_preview(), "[Image]\ndetails");
+    Ok(())
 }

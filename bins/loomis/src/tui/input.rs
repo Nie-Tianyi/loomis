@@ -3,6 +3,7 @@
 
 mod commands;
 mod completion;
+mod images;
 mod intervention;
 mod navigation;
 mod sessions;
@@ -30,14 +31,28 @@ impl App {
             || self.show_help
     }
 
-    /// Reads the system clipboard and runs its text through the paste
-    /// pipeline. No-op when the clipboard is empty or holds non-text data.
+    /// Prefer a screenshot when present, falling back to ordinary text paste.
     ///
     /// Used by the Ctrl+V binding and by right-click paste in terminals
     /// that forward the right mouse button to the application.
     pub fn paste_from_clipboard(&mut self) {
-        if let Ok(text) = arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
-            self.handle_paste(&text);
+        if self.is_modal_active() {
+            return;
+        }
+        let Ok(mut clipboard) = arboard::Clipboard::new() else {
+            self.show_notice("Clipboard unavailable".into());
+            return;
+        };
+        match clipboard.get_image() {
+            Ok(pixels) => match images::encode(pixels) {
+                Ok(image) => self.attach_image(image),
+                Err(error) => self.show_notice(error),
+            },
+            Err(_) => {
+                if let Ok(text) = clipboard.get_text() {
+                    self.handle_paste(&text);
+                }
+            }
         }
     }
 

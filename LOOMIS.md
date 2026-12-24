@@ -3,6 +3,15 @@
 This file provides guidance to the Loomis agent when working with code
 in this repository.
 
+## Image input
+
+Use the sibling agent_oxide checkout with MessageContent and structured
+PendingHints::push. Only loomis-core imports agent_oxide. Stage screenshots
+and explicit /image arguments in the TUI paste store. Keep binary sources
+out of text history, previews, profile synthesis and titles. The conversation
+client selects deepseek-flash while the outgoing history contains images.
+JSONL retains sources in plaintext.
+
 ## JSONL sessions
 
 Keep command dispatch in `runtime/sessions.rs`. The scheduler in

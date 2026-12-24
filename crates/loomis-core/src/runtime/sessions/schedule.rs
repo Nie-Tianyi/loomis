@@ -67,12 +67,12 @@ impl Schedule {
         &mut self,
         inner: &RuntimeInner,
         running: Arc<SessionAgent>,
-        input: String,
+        input: crate::MessageContent,
     ) {
         let events = inner.agent_tx.clone();
         self.current = Some(tokio::spawn(async move {
             let outcome =
-                std::panic::AssertUnwindSafe(running.run_with_events(&input, events.clone()))
+                std::panic::AssertUnwindSafe(running.run_with_events(input, events.clone()))
                     .catch_unwind()
                     .await;
             if outcome.is_err() {

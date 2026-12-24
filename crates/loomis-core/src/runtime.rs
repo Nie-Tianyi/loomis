@@ -46,7 +46,7 @@ pub(crate) use sessions::Sessions;
 #[derive(Debug, Clone)]
 pub enum RuntimeCommand {
     /// User submitted a message — push to memory and run the agent loop.
-    RunAgent(String),
+    RunAgent(crate::MessageContent),
     /// User typed !command — execute shell command asynchronously.
     RunShell(String),
     /// Queue a skill activation at a complete tool boundary.
@@ -85,7 +85,7 @@ pub struct Runtime {
 /// Internal state shared between the runtime handle and the driver task.
 struct RuntimeInner {
     /// Transferred to the driver once on spawn.
-    agent: Mutex<Option<Agent<DeepSeekClient>>>,
+    agent: Mutex<Option<Agent<crate::app::ConversationClient>>>,
     /// Session store and frontend replies for this runtime.
     sessions: Sessions,
     /// Awaited after terminal cleanup to surface final synchronization errors.
@@ -322,7 +322,7 @@ impl Runtime {
     }
 
     /// Submit a user message and run the agent loop.
-    pub fn run_agent(&self, input: String) {
+    pub fn run_agent(&self, input: crate::MessageContent) {
         self.send(RuntimeCommand::RunAgent(input));
     }
 
@@ -360,7 +360,7 @@ impl Runtime {
     /// Queue a hint for the next LLM call. Used while the agent is running —
     /// hints must not be pushed straight into memory mid-tool-call (that
     /// would violate the provider API contract).
-    pub fn inject_hint(&self, text: String) {
+    pub fn inject_hint(&self, text: crate::MessageContent) {
         let queued = self
             .inner
             .memory

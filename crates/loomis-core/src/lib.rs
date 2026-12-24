@@ -30,7 +30,7 @@ pub use agent_oxide::events::RunId;
 pub use agent_oxide::memory::{Memory, PendingHints, SharedMemory};
 pub use agent_oxide::observability::{RunMetrics, RunSnapshot, RunState};
 
-pub use agent_oxide::provider::{Message, Role};
+pub use agent_oxide::provider::{ContentBlock, Image, Message, MessageContent, Role};
 pub use agent_oxide::sandbox::SandboxConfig;
 pub use agent_oxide::sandbox::shell_filter::{CommandVerdict, ShellFilter};
 pub use agent_oxide::skills::{ActiveSkills, SkillRegistry};

@@ -155,7 +155,7 @@ pub struct App {
     // ── Retry ──
     /// The last input submitted to the agent — enables Ctrl+R retry
     /// after a failed run (Nielsen #9: recover from errors).
-    pub last_submitted_input: Option<String>,
+    pub last_submitted_input: Option<loomis_core::MessageContent>,
     /// First pending display fragment, including provisional tool announcements.
     pub(super) pending_output: Option<usize>,
 }

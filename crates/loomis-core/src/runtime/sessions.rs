@@ -22,7 +22,7 @@ use std::num::NonZeroUsize;
 use tokio::sync::watch;
 
 /// The engine instance whose exclusive writer belongs to this driver.
-type SessionAgent = Agent<DeepSeekClient>;
+type SessionAgent = Agent<crate::app::ConversationClient>;
 
 /// Asynchronous reply consumed by the frontend after draining engine events.
 #[derive(Debug)]

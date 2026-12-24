@@ -553,12 +553,15 @@ mod tests {
         crate::hooks::edit(&hook, &mut memory).await;
 
         let mem = &memory;
-        let plan_msg = mem
-            .messages()
-            .iter()
-            .find(|m| m.role == Role::System && m.content.starts_with(PLAN_MODE_MARKER));
+        let plan_msg = mem.messages().iter().find(|m| {
+            m.role == Role::System
+                && m.content
+                    .as_text()
+                    .unwrap_or_default()
+                    .starts_with(PLAN_MODE_MARKER)
+        });
         assert!(plan_msg.is_some(), "expected [PLAN_MODE] System message");
-        let content = &plan_msg.unwrap().content;
+        let content = &plan_msg.unwrap().content.text_preview();
         assert!(
             content.contains("PLAN MODE"),
             "should contain PLAN MODE heading"
@@ -590,7 +593,13 @@ mod tests {
         let plan_count = mem
             .messages()
             .iter()
-            .filter(|m| m.role == Role::System && m.content.starts_with(PLAN_MODE_MARKER))
+            .filter(|m| {
+                m.role == Role::System
+                    && m.content
+                        .as_text()
+                        .unwrap_or_default()
+                        .starts_with(PLAN_MODE_MARKER)
+            })
             .count();
         assert_eq!(plan_count, 0, "[PLAN_MODE] message should be removed");
         assert!(
@@ -622,7 +631,13 @@ mod tests {
         let plan_count = mem
             .messages()
             .iter()
-            .filter(|m| m.role == Role::System && m.content.starts_with(PLAN_MODE_MARKER))
+            .filter(|m| {
+                m.role == Role::System
+                    && m.content
+                        .as_text()
+                        .unwrap_or_default()
+                        .starts_with(PLAN_MODE_MARKER)
+            })
             .count();
         assert_eq!(
             plan_count, 1,
@@ -631,12 +646,18 @@ mod tests {
         let plan_msg = mem
             .messages()
             .iter()
-            .find(|m| m.role == Role::System && m.content.starts_with(PLAN_MODE_MARKER))
+            .find(|m| {
+                m.role == Role::System
+                    && m.content
+                        .as_text()
+                        .unwrap_or_default()
+                        .starts_with(PLAN_MODE_MARKER)
+            })
             .unwrap();
         assert!(
-            !plan_msg.content.contains("Old plan mode"),
+            !plan_msg.content.text_preview().contains("Old plan mode"),
             "should NOT contain old content, got: {}",
-            plan_msg.content
+            plan_msg.content.text_preview()
         );
     }
 

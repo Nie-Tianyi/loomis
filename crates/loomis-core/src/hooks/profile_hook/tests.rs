@@ -43,16 +43,19 @@ async fn test_injects_profile_message() {
     crate::hooks::edit(&hook, &mut memory).await;
 
     let mem = &memory;
-    let profile_msg = mem
-        .messages()
-        .iter()
-        .find(|m| m.role == Role::System && m.content.starts_with(PROFILE_MARKER));
+    let profile_msg = mem.messages().iter().find(|m| {
+        m.role == Role::System
+            && m.content
+                .as_text()
+                .unwrap_or_default()
+                .starts_with(PROFILE_MARKER)
+    });
 
     assert!(
         profile_msg.is_some(),
         "expected [PROFILE] System message after before_llm_call"
     );
-    let content = &profile_msg.unwrap().content;
+    let content = &profile_msg.unwrap().content.text_preview();
     assert!(
         content.contains("Sessions:"),
         "should contain session count"
@@ -82,7 +85,13 @@ async fn test_removes_old_profile_message_on_refresh() {
     let count = mem
         .messages()
         .iter()
-        .filter(|m| m.role == Role::System && m.content.starts_with(PROFILE_MARKER))
+        .filter(|m| {
+            m.role == Role::System
+                && m.content
+                    .as_text()
+                    .unwrap_or_default()
+                    .starts_with(PROFILE_MARKER)
+        })
         .count();
     assert_eq!(
         count, 1,

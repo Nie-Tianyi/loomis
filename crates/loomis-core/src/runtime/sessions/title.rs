@@ -109,7 +109,15 @@ impl EventObserver for AutoTitle {
             && !send.is_closed()
         {
             // A concurrent manual rename can drop the receiver at any point.
-            let _ = send.send(message.body.content.chars().take(INPUT_CHARS).collect());
+            let _ = send.send(
+                message
+                    .body
+                    .content
+                    .text_preview()
+                    .chars()
+                    .take(INPUT_CHARS)
+                    .collect(),
+            );
         }
     }
 }

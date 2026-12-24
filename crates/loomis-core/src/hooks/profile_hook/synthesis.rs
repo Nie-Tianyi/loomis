@@ -36,7 +36,7 @@ impl ProfileHook {
                 format!(
                     "[{}]: {}",
                     message.role.label(),
-                    truncate(&message.content, SYNTHESIS_MSG_MAX_BYTES)
+                    truncate(&message.content.text_preview(), SYNTHESIS_MSG_MAX_BYTES)
                 )
             })
             .collect::<Vec<_>>();

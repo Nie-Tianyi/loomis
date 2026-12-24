@@ -110,17 +110,19 @@ impl AgentHook for SystemPromptHook {
         mem: &agent_oxide::Memory,
         _ctx: &mut agent_oxide::HookContext<'_>,
     ) -> Result<Option<agent_oxide::memory::ContextPatch>, agent_oxide::AgentError> {
-        if mem
-            .messages()
-            .iter()
-            .any(|m| m.role == Role::System && m.content.starts_with(SYSPROMPT_MARKER))
-        {
+        if mem.messages().iter().any(|m| {
+            m.role == Role::System
+                && m.content
+                    .as_text()
+                    .unwrap_or_default()
+                    .starts_with(SYSPROMPT_MARKER)
+        }) {
             return Ok(None);
         }
         let contents = self
             .initial_messages()
             .into_iter()
-            .map(|msg| msg.content)
+            .map(|msg| msg.content.text_preview().into_owned())
             .collect();
         Ok(mem.system_patch("system_prompt", SYSPROMPT_MARKER, contents)?)
     }
@@ -367,9 +369,16 @@ mod tests {
         for m in mem.messages().iter() {
             assert_eq!(m.role, Role::System);
             assert!(
-                m.content.starts_with(SYSPROMPT_MARKER),
+                m.content
+                    .as_text()
+                    .unwrap_or_default()
+                    .starts_with(SYSPROMPT_MARKER),
                 "every seeded message must start with {SYSPROMPT_MARKER}, got: {}",
-                &m.content[..m.content.len().min(40)]
+                m.content
+                    .text_preview()
+                    .chars()
+                    .take(40)
+                    .collect::<String>()
             );
         }
     }
@@ -396,7 +405,7 @@ mod tests {
         let before: Vec<String> = memory
             .messages()
             .iter()
-            .map(|m| m.content.clone())
+            .map(|m| m.content.text_preview().into_owned())
             .collect();
 
         crate::hooks::edit(&hook, &mut memory).await;
@@ -404,7 +413,7 @@ mod tests {
         let after: Vec<String> = memory
             .messages()
             .iter()
-            .map(|m| m.content.clone())
+            .map(|m| m.content.text_preview().into_owned())
             .collect();
         assert_eq!(
             before, after,
@@ -422,7 +431,12 @@ mod tests {
         let first_count = memory
             .messages()
             .iter()
-            .filter(|m| m.content.starts_with(SYSPROMPT_MARKER))
+            .filter(|m| {
+                m.content
+                    .as_text()
+                    .unwrap_or_default()
+                    .starts_with(SYSPROMPT_MARKER)
+            })
             .count();
         // Main + environment are always seeded; project rules depend on the
         // test working directory, so only assert the minimum.
@@ -437,7 +451,12 @@ mod tests {
         let sysprompt_count = memory
             .messages()
             .iter()
-            .filter(|m| m.content.starts_with(SYSPROMPT_MARKER))
+            .filter(|m| {
+                m.content
+                    .as_text()
+                    .unwrap_or_default()
+                    .starts_with(SYSPROMPT_MARKER)
+            })
             .count();
         assert_eq!(
             sysprompt_count, first_count,
