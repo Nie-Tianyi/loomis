@@ -10,10 +10,18 @@ pub const DEFAULT_MODEL: &str = "deepseek-v4-pro";
 /// Default cheap model (compaction, profile synthesis, subagents).
 pub const DEFAULT_FLASH_MODEL: &str = "deepseek-v4-flash";
 
+/// Apply the Loomis audit destination without granting extra filesystem access.
+/// Invalid policies fall back to these settings without changing the file.
+fn sandbox_defaults() -> SandboxConfig {
+    let mut config = SandboxConfig::default();
+    config.audit.log_file = ".loomis/audit.jsonl".into();
+    config
+}
+
 /// Seed new workspace configurations with the local Rust dependency cache.
 /// Existing policies, including empty read-only lists, take precedence.
 fn initial_sandbox() -> SandboxConfig {
-    let mut config = SandboxConfig::default();
+    let mut config = sandbox_defaults();
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| {
@@ -102,40 +110,67 @@ impl CoreConfig {
         self
     }
 
-    /// Resolve the effective sandbox config.
-    ///
-    /// When no explicit config is given, loads `<ws>/.loomis/config.toml`
-    /// (safe defaults on failure) and rewrites the generic library audit
-    /// path (`.agent/audit.jsonl`) to the Loomis convention
-    /// (`.loomis/audit.jsonl`). An explicitly provided config is used
-    /// verbatim — a library consumer owns its audit path.
+    /// Prefer an explicit policy, then load the workspace file verbatim.
+    /// Missing files receive Loomis defaults. Existing files inherit framework
+    /// defaults for omitted fields. Read or parse errors leave the file intact.
     pub(crate) fn resolve_sandbox(&self) -> SandboxConfig {
-        let mut config = match &self.sandbox {
-            Some(config) => return config.clone(),
-            None => {
-                let config_path = self.workspace_root.join(".loomis").join("config.toml");
-                match SandboxConfig::load_or_init(&config_path, initial_sandbox) {
-                    Ok(cfg) => cfg,
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "Failed to load sandbox config, using safe defaults"
-                        );
-                        SandboxConfig::default()
-                    }
-                }
-            }
-        };
-        if config.audit.log_file == agent_oxide::sandbox::config::AuditConfig::default().log_file {
-            config.audit.log_file = ".loomis/audit.jsonl".into();
+        if let Some(config) = &self.sandbox {
+            return config.clone();
         }
-        config
+
+        let config_path = self.workspace_root.join(".loomis").join("config.toml");
+        SandboxConfig::load_or_init(&config_path, initial_sandbox).unwrap_or_else(|error| {
+            tracing::warn!(
+                path = %config_path.display(),
+                %error,
+                "Failed to load sandbox config, using safe defaults"
+            );
+            sandbox_defaults()
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Verify the serialized template independently of the runtime resolver.
+    #[test]
+    fn new_workspace_persists_loomis_audit_path() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = tempfile::tempdir()?;
+        let config = CoreConfig::new("test", workspace.path());
+        let path = workspace.path().join(".loomis/config.toml");
+
+        assert_eq!(
+            config.resolve_sandbox().audit.log_file,
+            ".loomis/audit.jsonl"
+        );
+        assert!(path.is_file());
+        assert_eq!(
+            SandboxConfig::load(&path)?.audit.log_file,
+            ".loomis/audit.jsonl"
+        );
+        Ok(())
+    }
+
+    /// The framework default is also a valid user-selected destination.
+    #[test]
+    fn existing_policy_preserves_explicit_audit_paths() -> std::io::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let config = CoreConfig::new("test", workspace.path());
+        let directory = workspace.path().join(".loomis");
+        std::fs::create_dir(&directory)?;
+        let path = directory.join("config.toml");
+
+        // Simulate editing the same file between launches.
+        for destination in [".agent/audit.jsonl", "custom/audit.jsonl"] {
+            let policy = format!("[audit]\nlog_file = '{destination}'\n");
+            std::fs::write(&path, &policy)?;
+            assert_eq!(config.resolve_sandbox().audit.log_file, destination);
+            assert_eq!(std::fs::read_to_string(&path)?, policy);
+        }
+        Ok(())
+    }
 
     /// User configuration can opt out of the Cargo registry on every launch.
     #[test]
