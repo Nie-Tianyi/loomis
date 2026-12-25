@@ -1,8 +1,8 @@
 //! Build bounded profile requests from snapshots. Only a complete response
 //! advances the checkpoint. Cancellation and invalid output leave it retryable.
 
-use super::ProfileHook;
 use crate::profile::{UserProfile, Verbosity, truncate};
+use agent_oxide::HookContext;
 use agent_oxide::{
     memory::SharedMemory,
     provider::{CompletionRequest, FinishReason, Message, Role},
@@ -16,86 +16,79 @@ const SYNTHESIS_CONTEXT_SIZE: usize = 10;
 /// Longer messages are truncated to keep the prompt compact.
 const SYNTHESIS_MSG_MAX_BYTES: usize = 1000;
 
-impl ProfileHook {
-    /// Snapshot the two sources independently and release their guards
-    /// before constructing the request. Errors never include conversation text.
-    fn synthesis_request(&self, memory: &SharedMemory) -> Result<CompletionRequest, &'static str> {
-        let profile_json = {
-            let store = self.store.read().map_err(|_| "profile lock poisoned")?;
-            serde_json::to_string_pretty(&store.profile)
-                .map_err(|_| "profile serialization failed")?
-        };
-        let snapshot = memory.read().map_err(|_| "memory unavailable")?;
-        let recent = snapshot
-            .messages()
-            .iter()
-            .rev()
-            .filter(|message| matches!(message.role, Role::User | Role::Assistant))
-            .take(SYNTHESIS_CONTEXT_SIZE)
-            .map(|message| {
-                format!(
-                    "[{}]: {}",
-                    message.role.label(),
-                    truncate(&message.content.text_preview(), SYNTHESIS_MSG_MAX_BYTES)
-                )
-            })
-            .collect::<Vec<_>>();
-        let prompt = build_synthesis_prompt(&profile_json, &recent.join("\n\n"));
-        Ok(CompletionRequest::new(
-            &self.flash_model,
-            vec![Message::new(Role::User, prompt)],
-        ))
-    }
+/// Build a bounded request from snapshots. Errors omit conversation data.
+fn synthesis_request(
+    model: &str,
+    profile: &UserProfile,
+    memory: &SharedMemory,
+) -> Result<CompletionRequest, &'static str> {
+    let profile_json =
+        serde_json::to_string_pretty(profile).map_err(|_| "profile serialization failed")?;
+    // Keep only recent text previews, newest first.
+    let snapshot = memory.read().map_err(|_| "memory unavailable")?;
+    let recent = snapshot
+        .messages()
+        .iter()
+        .rev()
+        .filter(|message| matches!(message.role, Role::User | Role::Assistant))
+        .take(SYNTHESIS_CONTEXT_SIZE)
+        .map(|message| {
+            format!(
+                "[{}]: {}",
+                message.role.label(),
+                truncate(&message.content.text_preview(), SYNTHESIS_MSG_MAX_BYTES)
+            )
+        })
+        .collect::<Vec<_>>();
+    let prompt = build_synthesis_prompt(&profile_json, &recent.join("\n\n"));
+    Ok(CompletionRequest::new(
+        model,
+        vec![Message::new(Role::User, prompt)],
+    ))
+}
 
-    /// Await the configured model without locks. Provider failures, incomplete
-    /// generations and cancelled calls leave the existing preferences intact.
-    pub(super) async fn run_synthesis(
-        &self,
-        memory: &SharedMemory,
-        ctx: &mut agent_oxide::HookContext<'_>,
-    ) {
-        let request = match self.synthesis_request(memory) {
-            Ok(request) => request,
-            Err(reason) => {
-                tracing::warn!(reason, "Cannot prepare profile synthesis");
-                return;
-            }
-        };
-        let Ok(response) = ctx.generate(request).await else {
-            tracing::warn!("Profile synthesis failed. Retrying on the next run");
-            return;
-        };
-        let Some(choice) = response.choices.into_iter().next() else {
-            tracing::warn!("Profile synthesis returned no choices");
-            return;
-        };
-        if choice.finish_reason != Some(FinishReason::Stop)
-            || choice
-                .message
-                .tool_calls
-                .is_some_and(|calls| !calls.is_empty())
-        {
-            tracing::warn!("Discarding incomplete profile synthesis");
-            return;
+/// Return evidence only for complete generations. Cancellation drops the
+/// request without changing the profile. Never log provider response bodies.
+pub(super) async fn generate(
+    model: &str,
+    profile: &UserProfile,
+    memory: &SharedMemory,
+    ctx: &mut HookContext<'_>,
+) -> Option<SynthesisUpdate> {
+    let request = match synthesis_request(model, profile, memory) {
+        Ok(request) => request,
+        Err(reason) => {
+            tracing::warn!(reason, "Cannot prepare profile synthesis");
+            return None;
         }
-        let Some(update) = choice
+    };
+    let Ok(response) = ctx.generate(request).await else {
+        tracing::warn!("Profile synthesis failed. Retrying on the next run");
+        return None;
+    };
+    let Some(choice) = response.choices.into_iter().next() else {
+        tracing::warn!("Profile synthesis returned no choices");
+        return None;
+    };
+    if choice.finish_reason != Some(FinishReason::Stop)
+        || choice
             .message
-            .content
-            .as_deref()
-            .and_then(parse_synthesis_response)
-        else {
-            tracing::warn!("Discarding invalid profile synthesis");
-            return;
-        };
-        let Ok(mut store) = self.store.write() else {
-            tracing::error!("Cannot commit synthesis: profile lock poisoned");
-            return;
-        };
-        update.merge(&mut store.profile);
-        store.profile.last_synthesis_session = store.profile.total_sessions;
-        store.profile.updated_at = agent_oxide::util::iso8601_now();
-        store.save();
+            .tool_calls
+            .is_some_and(|calls| !calls.is_empty())
+    {
+        tracing::warn!("Discarding incomplete profile synthesis");
+        return None;
     }
+    let Some(update) = choice
+        .message
+        .content
+        .as_deref()
+        .and_then(parse_synthesis_response)
+    else {
+        tracing::warn!("Discarding invalid profile synthesis");
+        return None;
+    };
+    Some(update)
 }
 
 /// Build the structured prompt sent to the flash model for profile synthesis.
@@ -150,7 +143,7 @@ invent signals."
 /// Partial evidence from a single completed model response.
 #[derive(Debug, serde::Deserialize, Default)]
 #[serde(default)]
-struct SynthesisUpdate {
+pub(super) struct SynthesisUpdate {
     /// Preferred interaction patterns.
     preferences: Vec<String>,
     /// Behaviors the user wants to avoid.
@@ -168,7 +161,7 @@ struct SynthesisUpdate {
 impl SynthesisUpdate {
     /// Apply only supported preferences. Preserve counters and timestamps
     /// owned by lifecycle hooks and leave omitted fields unchanged.
-    fn merge(self, profile: &mut UserProfile) {
+    pub(super) fn merge(self, profile: &mut UserProfile) {
         for (target, evidence) in [
             (&mut profile.preferences, self.preferences),
             (&mut profile.avoidances, self.avoidances),

@@ -354,6 +354,38 @@ async fn synthesis_retries_after_failure_and_drops_cancelled_work() {
     assert_eq!(store.profile.preferences, ["brief"]);
 }
 
+/// Simulate out-of-order responses without relying on task scheduling.
+/// The later run's evidence must survive both in memory and on disk.
+#[test]
+fn delayed_synthesis_preserves_newer_preferences() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let hook = make_hook(&root);
+    for _ in 1..SYNTHESIS_INTERVAL {
+        assert!(hook.finish_run().is_none());
+    }
+
+    // Both runs are due because neither has committed a checkpoint yet.
+    let earlier = hook.finish_run().ok_or("missing first snapshot")?;
+    let later = hook.finish_run().ok_or("missing retry snapshot")?;
+    hook.commit_synthesis(
+        later.total_sessions,
+        serde_json::from_str(r#"{"preferences":["new"]}"#)?,
+    );
+    hook.commit_synthesis(
+        earlier.total_sessions,
+        serde_json::from_str(r#"{"preferences":["old"]}"#)?,
+    );
+
+    let saved = ProfileStore::load(root.path());
+    let live = hook.store.read().map_err(|_| "profile lock poisoned")?;
+    for profile in [&live.profile, &saved.profile] {
+        assert_eq!(profile.preferences, ["new"]);
+        assert_eq!(profile.last_synthesis_session, later.total_sessions);
+        assert_eq!(profile.total_sessions, later.total_sessions);
+    }
+    Ok(())
+}
+
 // ── Session counter ──────────────────────────────────────────
 
 #[tokio::test]

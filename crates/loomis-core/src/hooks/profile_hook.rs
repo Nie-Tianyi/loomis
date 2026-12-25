@@ -1,142 +1,125 @@
-//! Hook that accumulates a user profile from agent-run lifecycle events
-//! and injects a `[PROFILE]` System message each LLM call.
-//!
-//! # Design
-//!
-//! The hook collects signals at two tiers:
-//!
-//! **Tier 1 — real-time rules** (zero token cost, synchronous):
-//! - Language detection from user input (`on_run_start`)
-//! - Per-tool terminal outcomes (`on_tool_finish`)
-//! - Session count + timestamp (`on_run_finish`)
-//!
-//! **Tier 2 — LLM synthesis** (cheap flash model, every N sessions):
-//! - `coding_conventions`, `preferences`, `avoidances`,
-//!   `expertise_signals`, `verbosity`
-//!
-//! The hook proposes a versioned edit before each request. Unchanged
-//! profile text retains its position and identity across session restores.
-//!
-//! # Synthesis
-//!
-//! Every `SYNTHESIS_INTERVAL` sessions, the hook collects the most
-//! recent user/assistant messages from conversation memory, sends them
-//! to the flash model with a structured prompt, and merges the parsed
-//! results into the profile. The engine awaits synthesis before Done.
+//! Save tool and run counters before periodic synthesis. Cancellation leaves
+//! the run recorded and the previous checkpoint eligible for retry.
 
 mod synthesis;
 #[cfg(test)]
 mod tests;
 
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{RwLock, RwLockWriteGuard};
 
 use agent_oxide::engine::{AgentHook, RunOutcome, ToolOutcome};
-use agent_oxide::memory::SharedMemory;
+use agent_oxide::memory::{ContextPatch, SharedMemory};
 use agent_oxide::provider::ToolCall;
+use agent_oxide::{AgentError, HookContext, Memory};
 
-use crate::profile::{PROFILE_MARKER, ProfileStore, build_profile_system_message, has_cjk};
+use crate::profile::{
+    PROFILE_MARKER, ProfileStore, UserProfile, build_profile_system_message, has_cjk,
+};
 
-// ── Constants ────────────────────────────────────────────────────────────────
-
-/// How many agent runs between LLM-driven profile synthesis passes.
-///
-/// Set conservatively — synthesis blocks the agent loop briefly and
-/// consumes a few hundred tokens.  Five sessions is frequent enough
-/// to pick up on preferences quickly without wasting API calls.
+/// Completed runs required since the last successful synthesis.
 const SYNTHESIS_INTERVAL: u64 = 5;
 
-/// Agent hook that collects user behaviour signals, periodically
-/// synthesises them via LLM, and injects a `[PROFILE]` System message
-/// so the agent personalises its responses.
+/// Collect workspace signals and inject a versioned profile system message.
 pub struct ProfileHook {
-    /// Shared profile store — loaded at construction, saved after each run.
-    store: Arc<RwLock<ProfileStore>>,
-    /// The cheap model used for synthesis (e.g. `"deepseek-chat"`).
+    /// Serialize mutations and disk writes to preserve their order.
+    store: RwLock<ProfileStore>,
+    /// Model selected for periodic preference extraction.
     flash_model: String,
 }
 
 impl ProfileHook {
-    /// Create a new profile hook.
-    ///
-    /// Loads (or creates) the profile from
-    /// `<workspace_root>/.loomis/profile.json`.
+    /// Load the workspace profile or use defaults for missing or invalid data.
     pub fn new(workspace_root: PathBuf, flash_model: String) -> Self {
-        let store = Arc::new(RwLock::new(ProfileStore::load(&workspace_root)));
-        Self { store, flash_model }
+        Self {
+            store: RwLock::new(ProfileStore::load(&workspace_root)),
+            flash_model,
+        }
+    }
+
+    /// Skip best-effort updates after a panic poisons the store.
+    fn write_store(&self) -> Option<RwLockWriteGuard<'_, ProfileStore>> {
+        self.store
+            .write()
+            .map_err(|_| {
+                tracing::error!("Cannot update profile: store lock poisoned");
+            })
+            .ok()
+    }
+
+    /// Count all terminal outcomes. Copy the profile only when synthesis
+    /// is due so the caller can release the lock before model I/O.
+    fn finish_run(&self) -> Option<UserProfile> {
+        let mut store = self.write_store()?;
+        store.profile.total_sessions = store.profile.total_sessions.saturating_add(1);
+        store.save_changes();
+
+        // A hand-edited checkpoint may be ahead of the run counter.
+        let profile = &store.profile;
+        let elapsed_runs = profile
+            .total_sessions
+            .saturating_sub(profile.last_synthesis_session);
+        (elapsed_runs >= SYNTHESIS_INTERVAL).then(|| profile.clone())
+    }
+
+    /// Merge evidence into live counters only if the request still covers
+    /// the latest completed run. Ignore responses overtaken by another run.
+    fn commit_synthesis(&self, session_count: u64, update: synthesis::SynthesisUpdate) {
+        let Some(mut store) = self.write_store() else {
+            return;
+        };
+        if store.profile.total_sessions != session_count {
+            return;
+        }
+        update.merge(&mut store.profile);
+        store.profile.last_synthesis_session = session_count;
+        store.save_changes();
     }
 }
 
 #[agent_oxide::async_trait]
 impl AgentHook for ProfileHook {
+    /// Stable identifier for diagnostics and context edits.
     fn name(&self) -> &'static str {
         "profile"
     }
 
-    /// Detect the user's language from their first few messages.
-    ///
-    /// Uses a crude CJK heuristic (Unicode block range check) that
-    /// is cheap, synchronous, and correct for Chinese users.
-    /// Once set to `"zh-CN"`, the preference is sticky — subsequent
-    /// English-only messages won't flip it back.  The LLM synthesis
-    /// may refine this later.
+    /// English-only input preserves a previously detected Chinese preference.
     async fn on_run_start(
         &self,
         _session_id: &str,
         user_input: &str,
         _memory: &SharedMemory,
-        _ctx: &mut agent_oxide::HookContext<'_>,
+        _ctx: &mut HookContext<'_>,
     ) {
-        let Ok(mut store) = self.store.write() else {
-            tracing::error!("Cannot update profile: store lock poisoned");
-            return;
-        };
-
-        // Sticky: once we've detected Chinese, don't regress.
-        if store.profile.language_preference != "zh-CN" && has_cjk(user_input) {
-            store.profile.language_preference = "zh-CN".to_string();
+        if has_cjk(user_input)
+            && let Some(mut store) = self.write_store()
+            && store.profile.language_preference != "zh-CN"
+        {
+            store.profile.language_preference = "zh-CN".into();
         }
     }
 
-    /// Persist the updated profile and optionally trigger synthesis.
-    ///
-    /// Synthesis fires when `total_sessions - last_synthesis_session`
-    /// reaches `SYNTHESIS_INTERVAL`.
+    /// Save the run first. Failed or cancelled synthesis retries on the next run.
     async fn on_run_finish(
         &self,
         _session_id: &str,
         _outcome: &RunOutcome,
         memory: &SharedMemory,
-        ctx: &mut agent_oxide::HookContext<'_>,
+        ctx: &mut HookContext<'_>,
     ) {
-        let needs_synthesis = {
-            let Ok(mut store) = self.store.write() else {
-                tracing::error!("Cannot update profile: store lock poisoned");
-                return;
-            };
-
-            // A hand-edited profile can contain stale or out-of-range counters.
-            store.profile.total_sessions = store.profile.total_sessions.saturating_add(1);
-            store.profile.updated_at = agent_oxide::util::iso8601_now();
-            store.save();
-
-            store
-                .profile
-                .total_sessions
-                .saturating_sub(store.profile.last_synthesis_session)
-                >= SYNTHESIS_INTERVAL
+        let Some(snapshot) = self.finish_run() else {
+            return;
         };
-
-        if needs_synthesis {
-            self.run_synthesis(memory, ctx).await;
+        if let Some(update) = synthesis::generate(&self.flash_model, &snapshot, memory, ctx).await {
+            self.commit_synthesis(snapshot.total_sessions, update);
         }
     }
 
     /// Record each completed request once without storing its payload.
     /// Only hooks that approved a call receive its terminal outcome.
     fn on_tool_finish(&self, _: &str, tool_call: &ToolCall, outcome: ToolOutcome<'_>) {
-        let Ok(mut store) = self.store.write() else {
-            tracing::error!("Cannot record tool outcome: profile store lock poisoned");
+        let Some(mut store) = self.write_store() else {
             return;
         };
         let stats = store
@@ -154,24 +137,21 @@ impl AgentHook for ProfileHook {
         }
     }
 
-    /// Refresh the `[PROFILE]` System message.
-    ///
-    /// Refresh the profile after all previous tool results are confirmed.
-    /// A new block follows the static prompt to preserve the cache prefix.
+    /// Propose an edit only when the rendered profile changes. Propagate
+    /// lock and patch errors to the engine before dispatch.
     async fn before_llm_call(
         &self,
         _session_id: &str,
-        mem: &agent_oxide::Memory,
-        _ctx: &mut agent_oxide::HookContext<'_>,
-    ) -> Result<Option<agent_oxide::memory::ContextPatch>, agent_oxide::AgentError> {
-        let store = self
-            .store
-            .read()
-            .map_err(|_| agent_oxide::AgentError::Memory("profile lock poisoned".into()))?;
-        Ok(mem.system_patch(
-            "profile",
-            PROFILE_MARKER,
-            vec![build_profile_system_message(&store.profile)],
-        )?)
+        memory: &Memory,
+        _ctx: &mut HookContext<'_>,
+    ) -> Result<Option<ContextPatch>, AgentError> {
+        let message = {
+            let store = self
+                .store
+                .read()
+                .map_err(|_| AgentError::Memory("profile lock poisoned".into()))?;
+            build_profile_system_message(&store.profile)
+        };
+        Ok(memory.system_patch(self.name(), PROFILE_MARKER, vec![message])?)
     }
 }

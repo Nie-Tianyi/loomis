@@ -180,9 +180,7 @@ impl UserProfile {
 
 /// Loads, holds, and persists a [`UserProfile`] to disk.
 ///
-/// The store is wrapped in `Arc<RwLock<ProfileStore>>` inside
-/// [`ProfileHook`](crate::hooks::ProfileHook) so it can be read for
-/// System-message injection and written for stat updates concurrently.
+/// The profile hook serializes changes and saves under its write lock.
 pub struct ProfileStore {
     /// The current profile — mutate in place, then call [`save`](Self::save).
     pub profile: UserProfile,
@@ -226,14 +224,24 @@ impl ProfileStore {
         }
     }
 
+    /// Timestamp a lifecycle change and persist it. A failed write is
+    /// logged and the in-memory change survives for the next save.
+    pub(crate) fn save_changes(&mut self) {
+        self.profile.updated_at = agent_oxide::util::iso8601_now();
+        self.save();
+    }
+
     /// Persist the current profile as pretty-printed JSON.
     ///
     /// Creates `.loomis/` if it doesn't exist.  Called from
     /// [`AgentHook::on_run_finish`](agent_oxide::AgentHook::on_run_finish) after every agent run.
     pub fn save(&self) {
         let path = profile_path(&self.workspace_root);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Some(parent) = path.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            tracing::error!(path = %parent.display(), %error, "Cannot create profile directory");
+            return;
         }
         match serde_json::to_string_pretty(&self.profile) {
             Ok(json) => {
