@@ -26,9 +26,6 @@ use agent_oxide::subagent::SubagentRegistry;
 /// `[PROFILE]`, `[TODO]`, and `[PLAN_MODE]`.
 pub(crate) const SYSPROMPT_MARKER: &str = "[SYSPROMPT]";
 
-/// Maximum bytes to load from a project-rules file before truncating.
-const PROJECT_RULES_MAX_BYTES: usize = 10_000;
-
 /// Project-level rules file candidates, in priority order.
 const PROJECT_RULES_FILES: &[&str] = &["LOOMIS.md", "AGENTS.md", "CLAUDE.md"];
 
@@ -287,8 +284,9 @@ fn detect_git_info(workspace_root: &Path) -> Option<String> {
 /// Try to load project-level rules from the workspace root.
 ///
 /// Resolution priority: `LOOMIS.md` → `AGENTS.md` → `CLAUDE.md`.
-/// Only the **first found** file is returned.  If no file exists or all
-/// reads fail, returns `None`.
+/// Include the first readable, nonblank UTF-8 file in full. Skip missing
+/// or blank candidates, warn on other read errors and return `None` if
+/// no candidate is usable.
 fn try_load_project_rules(workspace_root: &Path) -> Option<String> {
     for filename in PROJECT_RULES_FILES {
         let path = workspace_root.join(filename);
@@ -300,23 +298,7 @@ fn try_load_project_rules(workspace_root: &Path) -> Option<String> {
                     bytes = content.len(),
                     "Loaded project rules",
                 );
-                let truncated = if content.len() > PROJECT_RULES_MAX_BYTES {
-                    let boundary = content
-                        .char_indices()
-                        .take(PROJECT_RULES_MAX_BYTES)
-                        .last()
-                        .map(|(i, _)| i)
-                        .unwrap_or(PROJECT_RULES_MAX_BYTES);
-                    format!(
-                        "{}…\n\n[Truncated from {} bytes — original file is {} bytes]",
-                        &content[..boundary],
-                        PROJECT_RULES_MAX_BYTES,
-                        content.len()
-                    )
-                } else {
-                    content
-                };
-                return Some(format!("## Project Rules ({filename})\n\n{truncated}"));
+                return Some(format!("## Project Rules ({filename})\n\n{content}"));
             }
             Ok(_) => {
                 continue;
@@ -350,6 +332,31 @@ mod tests {
             Arc::new(SkillRegistry::empty()),
             Arc::new(SubagentRegistry::empty()),
         )
+    }
+
+    /// Check both session creation and reseeding after a clear. The final
+    /// instruction sits beyond the old cutoff in a multilingual rules file.
+    #[tokio::test]
+    async fn long_project_rules_survive_initial_and_repeated_seeding() -> std::io::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let rules = format!("{}最后一条规则。\n", "Project rule 项目规则\n".repeat(1200));
+        std::fs::write(workspace.path().join("LOOMIS.md"), &rules)?;
+        let hook = SystemPromptHook {
+            workspace_root: workspace.path().to_owned(),
+            ..make_hook()
+        };
+        let expected = format!("{SYSPROMPT_MARKER}\n\n## Project Rules (LOOMIS.md)\n\n{rules}");
+
+        // Empty memory exercises the hook's patch path independently of creation.
+        let initial = hook.initial_messages();
+        let mut memory = Memory::new();
+        crate::hooks::edit(&hook, &mut memory).await;
+        for messages in [initial.as_slice(), memory.messages()] {
+            assert!(messages.iter().any(|message| {
+                message.role == Role::System && message.content.as_text() == Some(expected.as_str())
+            }));
+        }
+        Ok(())
     }
 
     /// All seeded messages must carry the `[SYSPROMPT]` marker so they can
